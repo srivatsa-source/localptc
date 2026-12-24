@@ -1,0 +1,14 @@
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+WORKDIR /sandbox
+
+# Create non-root sandbox user (UID/GID 65534 already exists as nobody:nogroup)
+COPY api/ptc/sandbox_harness.py /sandbox/harness.py
+RUN chmod 0444 /sandbox/harness.py
+
+USER 65534:65534
+
+ENTRYPOINT ["python", "-u", "/sandbox/harness.py"]

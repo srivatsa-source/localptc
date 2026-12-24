@@ -1,0 +1,30 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+
+# Node / Next.js
+node_modules/
+web/node_modules/
+web/.next/
+web/out/
+
+# Local data & environment
+.env
+.env.*
+!.env.example
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite*
+
+# Logs, temp & OS artifacts
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db

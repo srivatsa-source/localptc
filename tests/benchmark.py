@@ -1,0 +1,525 @@
+"""Benchmark comparing Standard Sequential Tool Loop vs. LocalPTC on noisy-JSON tasks.
+
+Usage:
+    python tests/benchmark.py                                      # Auto: live Ollama if reachable, else mock
+    python tests/benchmark.py --mode mock --scenario parallel    # 5-tool parallel incident briefing
+    python tests/benchmark.py --mode mock --scenario chained     # list_repos -> filter -> per-repo issue+metrics
+    python tests/benchmark.py --mode ollama --model qwen2.5:3b --scenario chained --num-ctx 8192
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import re
+import sys
+import time
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from api.canonicalizer import PrefixStabilityTracker, ToolResultCache  # noqa: E402
+from api.compactor import count_tokens_items, count_tokens_text  # noqa: E402
+from api.config import settings  # noqa: E402
+from api.demo.mock_tools import MOCK_TOOL_SCHEMAS, call_mock_tool  # noqa: E402
+from api.ptc.orchestrator import (  # noqa: E402
+    default_upstream_chat,
+    run_ptc_request,
+    run_standard_loop,
+)
+from api.ptc.sandbox_runner import (  # noqa: E402
+    is_docker_available,
+    is_sandbox_image_present,
+    warm_sandbox_pool,
+)
+
+BENCHMARK_SYSTEM = (
+    "You are an SRE engineering assistant. Use the registered tools to gather facts "
+    "and answer concisely with exact verbatim values.\n"
+    "Current time: 2026-12-24T17:39:06+05:30\n"
+    "Request ID: bench-run-0001"
+)
+
+SCENARIOS: dict[str, dict[str, Any]] = {
+    "parallel": {
+        "user_prompt": (
+            "Produce a brief incident briefing for org 'acme' repo 'acme/localptc' issue #42 "
+            "service 'localptc-api' metric 'latency_p99' window '24h' and pricing for 'gpu-inference' "
+            "in 'us-east-1'. Include: (1) top doc id matching 'kv-cache', (2) issue severity, "
+            "(3) estimated monthly USD cost, (4) p99 latency ms, and (5) active repo count."
+        ),
+        "sequential_calls": [
+            ("search_docs", {"query": "kv-cache", "limit": 3}),
+            ("fetch_issue", {"repo": "acme/localptc", "issue_id": 42}),
+            ("get_pricing", {"service": "gpu-inference", "region": "us-east-1"}),
+            ("query_metrics", {"service": "localptc-api", "metric": "latency_p99", "window": "24h"}),
+            ("list_repos", {"org": "acme", "include_archived": False}),
+        ],
+        "ptc_script": """```python
+docs = search_docs(query="kv-cache", limit=3)
+issue = fetch_issue(repo="acme/localptc", issue_id=42)
+pricing = get_pricing(service="gpu-inference", region="us-east-1")
+metrics = query_metrics(service="localptc-api", metric="latency_p99", window="24h")
+repos = list_repos(org="acme", include_archived=False)
+print(f"top_doc={docs['results'][0]['id']}")
+print(f"issue_severity={issue['severity']}")
+print(f"monthly_usd={pricing['estimated_monthly_usd']}")
+print(f"p99_ms={metrics['summary']['p99']}")
+print(f"active_repos={repos['total_repos']}")
+```""",
+        "mock_final_text": (
+            "Incident briefing for acme/localptc#42:\n"
+            "- Top doc: doc-kv-01\n"
+            "- Severity: P1\n"
+            "- GPU inference monthly cost (us-east-1): $1058.50\n"
+            "- localptc-api p99 latency (24h): 486.75 ms\n"
+            "- Active repos: 3"
+        ),
+        "ground_truth": [
+            ("doc-kv-01", r"doc-kv-01"),
+            ("P1", r"\bP1\b"),
+            ("1058.5", r"1,?058\.50?"),
+            ("486.75", r"486\.75"),
+            ("3", r"(?i)(?:active[\s_-]*repos?[^\d]{0,12}\b3\b|\b3\b\s+active\s+repos?|\(5\)[^\d]{0,12}\b3\b)"),
+        ],
+    },
+    "chained": {
+        "user_prompt": (
+            "First call list_repos for org 'acme' (include_archived=False). "
+            "Then for EACH active repository returned, fetch issue #42 (fetch_issue) and "
+            "query its 24h 'latency_p99' metrics (query_metrics, using the repo short name after '/'). "
+            "Report: (1) each active repo name, (2) total open issues summed across active repos, "
+            "(3) issue severity, and (4) p99 latency ms."
+        ),
+        "sequential_calls": [
+            ("list_repos", {"org": "acme", "include_archived": False}),
+            ("fetch_issue", {"repo": "acme/localptc-core", "issue_id": 42}),
+            ("query_metrics", {"service": "localptc-core", "metric": "latency_p99", "window": "24h"}),
+            ("fetch_issue", {"repo": "acme/sandbox-runner", "issue_id": 42}),
+            ("query_metrics", {"service": "sandbox-runner", "metric": "latency_p99", "window": "24h"}),
+            ("fetch_issue", {"repo": "acme/localptc-ui", "issue_id": 42}),
+            ("query_metrics", {"service": "localptc-ui", "metric": "latency_p99", "window": "24h"}),
+        ],
+        "ptc_script": """```python
+repos_resp = list_repos(org="acme", include_archived=False)
+active = [r for r in repos_resp["repositories"] if not r["archived"]]
+total_open = sum(r["open_issues"] for r in active)
+print(f"active_count={len(active)}")
+print(f"total_open_issues={total_open}")
+for r in active:
+    iss = fetch_issue(repo=r["name"], issue_id=42)
+    met = query_metrics(service=r["name"].split("/")[1], metric="latency_p99", window="24h")
+    print(f"{r['name']}: open={r['open_issues']} severity={iss['severity']} p99_ms={met['summary']['p99']}")
+```""",
+        "mock_final_text": (
+            "Chained audit for active repos in org 'acme' (3 active):\n"
+            "- acme/localptc-core: severity P1, p99 latency 486.75 ms\n"
+            "- acme/sandbox-runner: severity P1, p99 latency 486.75 ms\n"
+            "- acme/localptc-ui: severity P1, p99 latency 486.75 ms\n"
+            "- Total open issues across active repos: 25"
+        ),
+        "ground_truth": [
+            ("localptc-core", r"localptc-core"),
+            ("sandbox-runner", r"sandbox-runner"),
+            ("localptc-ui", r"localptc-ui"),
+            ("25", r"\b25\b"),
+            ("486.75", r"486\.75"),
+        ],
+    },
+}
+
+
+def evaluate_accuracy(response_text: str, scenario: str) -> dict[str, Any]:
+    """Verify ground-truth values appear verbatim and flag any N/A masking."""
+    checks = SCENARIOS[scenario]["ground_truth"]
+    matched: list[str] = []
+    missing: list[str] = []
+    for label, pattern in checks:
+        if re.search(pattern, response_text):
+            matched.append(label)
+        else:
+            missing.append(label)
+
+    has_na = bool(re.search(r"\bN/A\b", response_text, re.IGNORECASE))
+    score = len(matched)
+    total = len(checks)
+    return {
+        "score": score,
+        "total": total,
+        "label": f"{score}/{total}" + (" (contains N/A)" if has_na else ""),
+        "passed": score == total and not has_na,
+        "matched": matched,
+        "missing": missing,
+        "has_na": has_na,
+    }
+
+
+def _extract_response_text(resp: dict[str, Any]) -> str:
+    choices = resp.get("choices") or []
+    if not choices:
+        return ""
+    msg = choices[0].get("message") or {}
+    return str(msg.get("content") or "")
+
+
+async def probe_ollama(base_url: str) -> tuple[bool, list[str]]:
+    tags_url = base_url.replace("/v1", "").rstrip("/") + "/api/tags"
+    try:
+        async with httpx.AsyncClient(timeout=2.0) as client:
+            resp = await client.get(tags_url)
+            if resp.status_code != 200:
+                return False, []
+            data = resp.json()
+            models = [m.get("name", "") for m in data.get("models", []) if m.get("name")]
+            return True, models
+    except Exception:
+        return False, []
+
+
+def _make_mock_llm_pair(scenario: str) -> tuple[
+    Callable[[dict[str, Any]], Awaitable[dict[str, Any]]],
+    Callable[[dict[str, Any]], Awaitable[dict[str, Any]]],
+]:
+    """Build realistic latency-simulated mock LLM handlers (prefill + decode scaling)."""
+    cfg = SCENARIOS[scenario]
+    seq_calls = cfg["sequential_calls"]
+    ptc_script = cfg["ptc_script"]
+    final_text = cfg["mock_final_text"]
+
+    def _simulate_latency_sec(in_tokens: int, out_tokens: int) -> float:
+        # ~180ms TTFT + 0.08ms/prompt_tok + 14ms/generated_tok
+        return 0.18 + (in_tokens * 0.00008) + (out_tokens * 0.014)
+
+    std_step = 0
+
+    async def std_llm(payload: dict[str, Any]) -> dict[str, Any]:
+        nonlocal std_step
+        in_tokens = count_tokens_items(payload.get("messages", []))
+        if payload.get("tools"):
+            in_tokens += count_tokens_text(json.dumps(payload["tools"]))
+
+        if std_step < len(seq_calls):
+            t_name, t_args = seq_calls[std_step]
+            std_step += 1
+            call_obj = {
+                "id": f"call_{std_step}",
+                "type": "function",
+                "function": {"name": t_name, "arguments": json.dumps(t_args)},
+            }
+            out_tokens = count_tokens_text(json.dumps(call_obj))
+            await asyncio.sleep(_simulate_latency_sec(in_tokens, out_tokens))
+            return {
+                "id": f"chatcmpl-std-{std_step}",
+                "object": "chat.completion",
+                "model": "mock-simulated-7b",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "", "tool_calls": [call_obj]},
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": in_tokens,
+                    "completion_tokens": out_tokens,
+                    "total_tokens": in_tokens + out_tokens,
+                },
+            }
+
+        out_tokens = count_tokens_text(final_text)
+        await asyncio.sleep(_simulate_latency_sec(in_tokens, out_tokens))
+        return {
+            "id": "chatcmpl-std-final",
+            "object": "chat.completion",
+            "model": "mock-simulated-7b",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": final_text}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": in_tokens,
+                "completion_tokens": out_tokens,
+                "total_tokens": in_tokens + out_tokens,
+            },
+        }
+
+    ptc_step = 0
+
+    async def ptc_llm(payload: dict[str, Any]) -> dict[str, Any]:
+        nonlocal ptc_step
+        ptc_step += 1
+        in_tokens = count_tokens_items(payload.get("messages", []))
+        content = ptc_script if ptc_step == 1 else final_text
+        out_tokens = count_tokens_text(content)
+        await asyncio.sleep(_simulate_latency_sec(in_tokens, out_tokens))
+        return {
+            "id": f"chatcmpl-ptc-{ptc_step}",
+            "object": "chat.completion",
+            "model": "mock-simulated-7b",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": in_tokens,
+                "completion_tokens": out_tokens,
+                "total_tokens": in_tokens + out_tokens,
+            },
+        }
+
+    return std_llm, ptc_llm
+
+
+async def run_benchmark(
+    *,
+    mode: str = "auto",
+    model: str | None = None,
+    scenario: str = "parallel",
+    num_ctx: int = 8192,
+    trace_cb: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+) -> dict[str, Any]:
+    """Run identical task via Standard Sequential Loop vs. LocalPTC."""
+    if scenario not in SCENARIOS:
+        raise ValueError(f"Unknown scenario `{scenario}`. Expected one of: {sorted(SCENARIOS)}")
+
+    ollama_ok, ollama_models = await probe_ollama(settings.UPSTREAM_BASE_URL)
+    target_model = model or settings.DEFAULT_MODEL
+
+    if mode == "ollama":
+        if not ollama_ok:
+            raise RuntimeError(f"Ollama not reachable at {settings.UPSTREAM_BASE_URL}")
+        use_live_ollama = True
+    elif mode == "mock":
+        use_live_ollama = False
+    else:
+        use_live_ollama = ollama_ok
+
+    if use_live_ollama and ollama_models and target_model not in ollama_models:
+        target_model = ollama_models[0]
+
+    docker_ok, docker_info = is_docker_available()
+    image_ok = is_sandbox_image_present() if docker_ok else False
+
+    warm_ready = False
+    if docker_ok and image_ok:
+        warm_sandbox_pool.reset_for_reuse()
+        warm_ready = (await warm_sandbox_pool.warm()) is not None
+
+    if use_live_ollama:
+        upstream_source = f"LIVE_OLLAMA ({target_model}, num_ctx={num_ctx})"
+
+        async def std_llm(payload: dict[str, Any]) -> dict[str, Any]:
+            return await default_upstream_chat(
+                {**payload, "model": target_model, "temperature": 0.0, "options": {"num_ctx": num_ctx}}
+            )
+
+        async def ptc_llm(payload: dict[str, Any]) -> dict[str, Any]:
+            return await default_upstream_chat(
+                {**payload, "model": target_model, "temperature": 0.0, "options": {"num_ctx": num_ctx}}
+            )
+    else:
+        upstream_source = "SIMULATED_MOCK_UPSTREAM (7B-class latency model)"
+        std_llm, ptc_llm = _make_mock_llm_pair(scenario)
+        target_model = "mock-simulated-7b"
+
+    async def raw_exec(name: str, args: dict[str, Any]) -> Any:
+        return await call_mock_tool(name, args, simulated_latency_ms=40.0)
+
+    std_tracker = PrefixStabilityTracker(redis_url=None)
+    std_cache = ToolResultCache(redis_url=None)
+    ptc_tracker = PrefixStabilityTracker(redis_url=None)
+    ptc_cache = ToolResultCache(redis_url=None)
+
+    base_request = {
+        "model": target_model,
+        "messages": [
+            {"role": "system", "content": BENCHMARK_SYSTEM},
+            {"role": "user", "content": SCENARIOS[scenario]["user_prompt"]},
+        ],
+        "tools": MOCK_TOOL_SCHEMAS,
+    }
+
+    std_res = await run_standard_loop(
+        base_request,
+        llm_call=std_llm,
+        raw_executor=raw_exec,
+        tool_cache=std_cache,
+        tracker=std_tracker,
+        session_id=f"bench-{scenario}-std",
+        trace_cb=trace_cb,
+    )
+
+    ptc_res = await run_ptc_request(
+        base_request,
+        llm_call=ptc_llm,
+        raw_executor=raw_exec,
+        tool_cache=ptc_cache,
+        tracker=ptc_tracker,
+        session_id=f"bench-{scenario}-ptc",
+        mode="ptc",
+        trace_cb=trace_cb,
+    )
+
+    if warm_ready:
+        await warm_sandbox_pool.shutdown()
+
+    std_text = _extract_response_text(std_res.response)
+    ptc_text = _extract_response_text(ptc_res.response)
+    std_acc = evaluate_accuracy(std_text, scenario)
+    ptc_acc = evaluate_accuracy(ptc_text, scenario)
+
+    std_sec = std_res.duration_ms / 1000.0
+    ptc_sec = max(ptc_res.duration_ms / 1000.0, 0.001)
+    speedup = round(std_sec / ptc_sec, 2)
+    token_reduction_pct = (
+        round(((std_res.total_tokens - ptc_res.total_tokens) / std_res.total_tokens) * 100.0, 1)
+        if std_res.total_tokens > 0
+        else 0.0
+    )
+    kill_gate_passed = (
+        ptc_res.mode_used == "ptc"
+        and ptc_acc["passed"]
+        and speedup >= 2.0
+        and token_reduction_pct > 50.0
+    )
+
+    return {
+        "timestamp": time.time(),
+        "scenario": scenario,
+        "num_ctx": num_ctx,
+        "upstream_source": upstream_source,
+        "is_live_ollama": use_live_ollama,
+        "model": target_model,
+        "sandbox_docker_available": docker_ok,
+        "sandbox_image_present": image_ok,
+        "sandbox_warm_pool_ready": warm_ready,
+        "sandbox_info": docker_info,
+        "standard": {
+            "mode_used": std_res.mode_used,
+            "wall_clock_sec": round(std_sec, 3),
+            "duration_ms": std_res.duration_ms,
+            "llm_turns": std_res.llm_turns,
+            "input_tokens": std_res.input_tokens,
+            "output_tokens": std_res.output_tokens,
+            "total_tokens": std_res.total_tokens,
+            "tool_calls_count": std_res.tool_calls_count,
+            "raw_tool_bytes": std_res.raw_tool_bytes,
+            "prefix_hash": std_res.prefix_hash,
+            "prefix_stable": std_res.prefix_stable,
+            "turn_timeline": std_res.turn_timeline,
+            "final_text": std_text,
+            "accuracy": std_acc,
+        },
+        "ptc": {
+            "mode_used": ptc_res.mode_used,
+            "wall_clock_sec": round(ptc_sec, 3),
+            "duration_ms": ptc_res.duration_ms,
+            "llm_turns": ptc_res.llm_turns,
+            "input_tokens": ptc_res.input_tokens,
+            "output_tokens": ptc_res.output_tokens,
+            "total_tokens": ptc_res.total_tokens,
+            "tool_calls_count": ptc_res.tool_calls_count,
+            "raw_tool_bytes": ptc_res.raw_tool_bytes,
+            "sandbox_duration_ms": ptc_res.sandbox_duration_ms,
+            "sandbox_stdout": ptc_res.sandbox_stdout,
+            "sandbox_stderr": ptc_res.sandbox_stderr,
+            "generated_code": ptc_res.generated_code,
+            "turn1_raw_output": ptc_res.turn1_raw_output,
+            "self_healed": ptc_res.self_healed,
+            "fallback_reason": ptc_res.fallback_reason,
+            "prefix_hash": ptc_res.prefix_hash,
+            "prefix_stable": ptc_res.prefix_stable,
+            "relocated_items": ptc_res.relocated_items,
+            "turn_timeline": ptc_res.turn_timeline,
+            "final_text": ptc_text,
+            "accuracy": ptc_acc,
+        },
+        "comparison": {
+            "speedup_x": speedup,
+            "token_reduction_pct": token_reduction_pct,
+            "turns_saved": std_res.llm_turns - ptc_res.llm_turns,
+            "kill_gate_passed": kill_gate_passed,
+            "kill_gate_criteria": ">=2.0x speedup AND >50% token reduction AND 100% PTC accuracy (no N/A)",
+        },
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Benchmark Standard Loop vs. LocalPTC")
+    parser.add_argument("--mode", choices=["auto", "mock", "ollama"], default="auto")
+    parser.add_argument("--scenario", choices=sorted(SCENARIOS), default="parallel")
+    parser.add_argument("--model", default=None)
+    parser.add_argument("--num-ctx", type=int, default=8192, help="Ollama context window (options.num_ctx)")
+    parser.add_argument("--json", action="store_true", help="Output raw JSON report")
+    args = parser.parse_args()
+
+    report = asyncio.run(
+        run_benchmark(
+            mode=args.mode,
+            model=args.model,
+            scenario=args.scenario,
+            num_ctx=args.num_ctx,
+        )
+    )
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return 0
+
+    std = report["standard"]
+    ptc = report["ptc"]
+    cmp_ = report["comparison"]
+
+    print("=" * 76)
+    print(f"LocalPTC Benchmark [{report['scenario']}] — {report['upstream_source']}")
+    print(
+        f"Sandbox Docker available: {report['sandbox_docker_available']} "
+        f"(image present: {report['sandbox_image_present']}, warm pool: {report['sandbox_warm_pool_ready']})"
+    )
+    print("=" * 76)
+    print(f"{'Metric':<28} {'Standard Loop':>20} {'LocalPTC':>20}")
+    print("-" * 76)
+    print(f"{'Mode Used':<28} {std['mode_used']:>20} {ptc['mode_used']:>20}")
+    print(f"{'Wall-clock (s)':<28} {std['wall_clock_sec']:>20.3f} {ptc['wall_clock_sec']:>20.3f}")
+    print(f"{'LLM Turns':<28} {std['llm_turns']:>20} {ptc['llm_turns']:>20}")
+    print(f"{'Input Tokens':<28} {std['input_tokens']:>20} {ptc['input_tokens']:>20}")
+    print(f"{'Output Tokens':<28} {std['output_tokens']:>20} {ptc['output_tokens']:>20}")
+    print(f"{'Total Tokens':<28} {std['total_tokens']:>20} {ptc['total_tokens']:>20}")
+    print(f"{'Tool Calls Executed':<28} {std['tool_calls_count']:>20} {ptc['tool_calls_count']:>20}")
+    print(f"{'Sandbox Duration (ms)':<28} {'—':>20} {ptc['sandbox_duration_ms']:>20.1f}")
+    print(f"{'Accuracy':<28} {std['accuracy']['label']:>20} {ptc['accuracy']['label']:>20}")
+    print(f"{'Prefix Cache Stable':<28} {str(std['prefix_stable']):>20} {str(ptc['prefix_stable']):>20}")
+    print("-" * 76)
+    print(f"Speedup:          {cmp_['speedup_x']}x")
+    print(f"Token reduction:  {cmp_['token_reduction_pct']}%")
+    print(f"LLM turns saved:  {cmp_['turns_saved']}")
+    print(
+        f"Accuracy gate:    STD={'PASS' if std['accuracy']['passed'] else 'FAIL'} "
+        f"({std['accuracy']['label']}) | PTC={'PASS' if ptc['accuracy']['passed'] else 'FAIL'} "
+        f"({ptc['accuracy']['label']})"
+    )
+    if std["accuracy"]["missing"]:
+        print(f"  STD missing:    {', '.join(std['accuracy']['missing'])}")
+    if ptc["accuracy"]["missing"]:
+        print(f"  PTC missing:    {', '.join(ptc['accuracy']['missing'])}")
+    print(f"Kill gate (>=2x, >50% tok, 100% acc): {'PASS' if cmp_['kill_gate_passed'] else 'FAIL'}")
+    if ptc.get("fallback_reason"):
+        print(f"Fallback reason:  {ptc['fallback_reason']}")
+    if ptc["tool_calls_count"] == 0:
+        raw_t1 = (ptc.get("turn1_raw_output") or ptc.get("final_text") or "").strip()
+        print("\nTurn 1 raw output (first 400 chars — 0 tool calls executed):")
+        print(raw_t1[:400])
+    if ptc["accuracy"]["score"] < ptc["accuracy"]["total"]:
+        print("\nExecuted Python script (ptc_script — accuracy below 100%):")
+        print(ptc.get("generated_code") or "(none)")
+        print("\nSandbox distilled stdout:")
+        print(ptc.get("sandbox_stdout") or "(empty)")
+    elif ptc.get("sandbox_stdout"):
+        print("\nSandbox distilled stdout:")
+        print(ptc["sandbox_stdout"])
+    print("=" * 76)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
