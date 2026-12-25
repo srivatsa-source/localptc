@@ -1,10 +1,11 @@
 """Benchmark comparing Standard Sequential Tool Loop vs. LocalPTC on noisy-JSON tasks.
 
 Usage:
-    python tests/benchmark.py                                      # Auto: live Ollama if reachable, else mock
+    python tests/benchmark.py                                      # Auto: live upstream if reachable, else mock
     python tests/benchmark.py --mode mock --scenario parallel    # 5-tool parallel incident briefing
     python tests/benchmark.py --mode mock --scenario chained     # list_repos -> filter -> per-repo issue+metrics
     python tests/benchmark.py --mode ollama --model qwen2.5:3b --scenario chained --num-ctx 8192
+    python tests/benchmark.py --mode openai --model llama-3.3-70b-versatile --scenario chained
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -169,18 +171,67 @@ def _extract_response_text(resp: dict[str, Any]) -> str:
     return str(msg.get("content") or "")
 
 
-async def probe_ollama(base_url: str) -> tuple[bool, list[str]]:
-    tags_url = base_url.replace("/v1", "").rstrip("/") + "/api/tags"
+def _is_local_ollama_url(base_url: str) -> bool:
+    """Return True when UPSTREAM_BASE_URL points to a local host (Ollama-style options.num_ctx)."""
+    host = (urlparse(base_url).hostname or "").lower()
+    return host in {"localhost", "127.0.0.1", "::1", "host.docker.internal"}
+
+
+async def probe_upstream(
+    base_url: str,
+    api_key: str | None = None,
+) -> tuple[bool, list[str]]:
+    """Probe any OpenAI-compatible server via GET {UPSTREAM_BASE_URL}/models."""
+    models_url = base_url.rstrip("/") + "/models"
+    key = settings.UPSTREAM_API_KEY if api_key is None else api_key
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    timeout_sec = 2.0 if _is_local_ollama_url(base_url) else 5.0
     try:
-        async with httpx.AsyncClient(timeout=2.0) as client:
-            resp = await client.get(tags_url)
+        async with httpx.AsyncClient(timeout=timeout_sec) as client:
+            resp = await client.get(models_url, headers=headers)
             if resp.status_code != 200:
                 return False, []
             data = resp.json()
-            models = [m.get("name", "") for m in data.get("models", []) if m.get("name")]
+            if isinstance(data.get("data"), list):
+                models = [str(m["id"]) for m in data["data"] if isinstance(m, dict) and m.get("id")]
+            elif isinstance(data.get("models"), list):
+                models = [str(m["name"]) for m in data["models"] if isinstance(m, dict) and m.get("name")]
+            else:
+                models = []
             return True, models
     except Exception:
         return False, []
+
+
+async def probe_ollama(base_url: str) -> tuple[bool, list[str]]:
+    """Backwards-compatible alias for probe_upstream."""
+    return await probe_upstream(base_url, settings.UPSTREAM_API_KEY)
+
+
+async def warmup_upstream(
+    model: str,
+    *,
+    base_url: str,
+    api_key: str | None = None,
+    timeout_sec: float = 30.0,
+) -> bool:
+    """Best-effort standard OpenAI 1-token chat/completions warmup (never fails the run)."""
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": [{"role": "user", "content": "ping"}],
+        "max_tokens": 1,
+        "temperature": 0.0,
+    }
+    try:
+        await default_upstream_chat(
+            payload,
+            base_url=base_url,
+            api_key=api_key,
+            timeout_sec=timeout_sec,
+        )
+        return True
+    except Exception:
+        return False
 
 
 def _make_mock_llm_pair(scenario: str) -> tuple[
@@ -283,20 +334,30 @@ async def run_benchmark(
     if scenario not in SCENARIOS:
         raise ValueError(f"Unknown scenario `{scenario}`. Expected one of: {sorted(SCENARIOS)}")
 
-    ollama_ok, ollama_models = await probe_ollama(settings.UPSTREAM_BASE_URL)
-    target_model = model or settings.DEFAULT_MODEL
+    base_url = settings.UPSTREAM_BASE_URL
+    api_key = settings.UPSTREAM_API_KEY
+    is_local = _is_local_ollama_url(base_url)
 
-    if mode == "ollama":
-        if not ollama_ok:
-            raise RuntimeError(f"Ollama not reachable at {settings.UPSTREAM_BASE_URL}")
-        use_live_ollama = True
-    elif mode == "mock":
-        use_live_ollama = False
+    if mode == "mock":
+        upstream_ok, available_models = False, []
+        use_live_upstream = False
     else:
-        use_live_ollama = ollama_ok
+        upstream_ok, available_models = await probe_upstream(base_url, api_key)
+        if mode in {"ollama", "openai"}:
+            if not upstream_ok:
+                raise RuntimeError(f"Upstream not reachable at {base_url.rstrip('/')}/models")
+            use_live_upstream = True
+        else:
+            use_live_upstream = upstream_ok
 
-    if use_live_ollama and ollama_models and target_model not in ollama_models:
-        target_model = ollama_models[0]
+    target_model = model or settings.DEFAULT_MODEL
+    if (
+        use_live_upstream
+        and model is None
+        and available_models
+        and target_model not in available_models
+    ):
+        target_model = available_models[0]
 
     docker_ok, docker_info = is_docker_available()
     image_ok = is_sandbox_image_present() if docker_ok else False
@@ -306,17 +367,39 @@ async def run_benchmark(
         warm_sandbox_pool.reset_for_reuse()
         warm_ready = (await warm_sandbox_pool.warm()) is not None
 
-    if use_live_ollama:
-        upstream_source = f"LIVE_OLLAMA ({target_model}, num_ctx={num_ctx})"
+    std_retry_stats: dict[str, float] = {"retries": 0.0, "sleep_sec": 0.0}
+    ptc_retry_stats: dict[str, float] = {"retries": 0.0, "sleep_sec": 0.0}
+
+    if use_live_upstream:
+        host = urlparse(base_url).hostname or base_url
+        if is_local:
+            upstream_source = f"LIVE_OLLAMA ({target_model}, num_ctx={num_ctx})"
+        else:
+            upstream_source = f"LIVE_OPENAI ({target_model} @ {host})"
+
+        # Best-effort standard 1-token warmup (non-fatal on remote/non-Ollama endpoints)
+        await warmup_upstream(target_model, base_url=base_url, api_key=api_key)
+
+        def _build_live_payload(payload: dict[str, Any]) -> dict[str, Any]:
+            req: dict[str, Any] = {**payload, "model": target_model, "temperature": 0.0}
+            if is_local:
+                req["options"] = {"num_ctx": num_ctx}
+            return req
 
         async def std_llm(payload: dict[str, Any]) -> dict[str, Any]:
             return await default_upstream_chat(
-                {**payload, "model": target_model, "temperature": 0.0, "options": {"num_ctx": num_ctx}}
+                _build_live_payload(payload),
+                base_url=base_url,
+                api_key=api_key,
+                retry_stats=std_retry_stats,
             )
 
         async def ptc_llm(payload: dict[str, Any]) -> dict[str, Any]:
             return await default_upstream_chat(
-                {**payload, "model": target_model, "temperature": 0.0, "options": {"num_ctx": num_ctx}}
+                _build_live_payload(payload),
+                base_url=base_url,
+                api_key=api_key,
+                retry_stats=ptc_retry_stats,
             )
     else:
         upstream_source = "SIMULATED_MOCK_UPSTREAM (7B-class latency model)"
@@ -340,63 +423,71 @@ async def run_benchmark(
         "tools": MOCK_TOOL_SCHEMAS,
     }
 
-    std_res = await run_standard_loop(
-        base_request,
-        llm_call=std_llm,
-        raw_executor=raw_exec,
-        tool_cache=std_cache,
-        tracker=std_tracker,
-        session_id=f"bench-{scenario}-std",
-        trace_cb=trace_cb,
-    )
+    std_res = None
+    std_error: str | None = None
+    std_error_status: int | None = None
+    std_t0 = time.perf_counter()
+    try:
+        std_res = await run_standard_loop(
+            base_request,
+            llm_call=std_llm,
+            raw_executor=raw_exec,
+            tool_cache=std_cache,
+            tracker=std_tracker,
+            session_id=f"bench-{scenario}-std",
+            trace_cb=trace_cb,
+        )
+    except httpx.HTTPStatusError as exc:
+        code = exc.response.status_code
+        reason = (exc.response.reason_phrase or "").strip()
+        std_error_status = code
+        std_error = f"FAILED (HTTP {code} {reason})" if reason else f"FAILED (HTTP {code})"
+        print(
+            f"[Standard Loop {std_error}; continuing to LocalPTC...]",
+            flush=True,
+        )
+    std_elapsed_ms = round((time.perf_counter() - std_t0) * 1000, 2)
 
-    ptc_res = await run_ptc_request(
-        base_request,
-        llm_call=ptc_llm,
-        raw_executor=raw_exec,
-        tool_cache=ptc_cache,
-        tracker=ptc_tracker,
-        session_id=f"bench-{scenario}-ptc",
-        mode="ptc",
-        trace_cb=trace_cb,
-    )
+    try:
+        ptc_res = await run_ptc_request(
+            base_request,
+            llm_call=ptc_llm,
+            raw_executor=raw_exec,
+            tool_cache=ptc_cache,
+            tracker=ptc_tracker,
+            session_id=f"bench-{scenario}-ptc",
+            mode="ptc",
+            trace_cb=trace_cb,
+        )
+    finally:
+        if warm_ready:
+            await warm_sandbox_pool.shutdown()
 
-    if warm_ready:
-        await warm_sandbox_pool.shutdown()
-
-    std_text = _extract_response_text(std_res.response)
     ptc_text = _extract_response_text(ptc_res.response)
-    std_acc = evaluate_accuracy(std_text, scenario)
     ptc_acc = evaluate_accuracy(ptc_text, scenario)
-
-    std_sec = std_res.duration_ms / 1000.0
     ptc_sec = max(ptc_res.duration_ms / 1000.0, 0.001)
-    speedup = round(std_sec / ptc_sec, 2)
-    token_reduction_pct = (
-        round(((std_res.total_tokens - ptc_res.total_tokens) / std_res.total_tokens) * 100.0, 1)
-        if std_res.total_tokens > 0
-        else 0.0
-    )
-    kill_gate_passed = (
-        ptc_res.mode_used == "ptc"
-        and ptc_acc["passed"]
-        and speedup >= 2.0
-        and token_reduction_pct > 50.0
-    )
 
-    return {
-        "timestamp": time.time(),
-        "scenario": scenario,
-        "num_ctx": num_ctx,
-        "upstream_source": upstream_source,
-        "is_live_ollama": use_live_ollama,
-        "model": target_model,
-        "sandbox_docker_available": docker_ok,
-        "sandbox_image_present": image_ok,
-        "sandbox_warm_pool_ready": warm_ready,
-        "sandbox_info": docker_info,
-        "standard": {
+    if std_res is not None:
+        std_text = _extract_response_text(std_res.response)
+        std_acc = evaluate_accuracy(std_text, scenario)
+        std_sec = std_res.duration_ms / 1000.0
+        speedup: float | None = round(std_sec / ptc_sec, 2)
+        token_reduction_pct: float | None = (
+            round(((std_res.total_tokens - ptc_res.total_tokens) / std_res.total_tokens) * 100.0, 1)
+            if std_res.total_tokens > 0
+            else 0.0
+        )
+        turns_saved: int | None = std_res.llm_turns - ptc_res.llm_turns
+        kill_gate_passed = (
+            ptc_res.mode_used == "ptc"
+            and ptc_acc["passed"]
+            and speedup >= 2.0
+            and token_reduction_pct > 50.0
+        )
+        standard_block: dict[str, Any] = {
             "mode_used": std_res.mode_used,
+            "error": None,
+            "error_status": None,
             "wall_clock_sec": round(std_sec, 3),
             "duration_ms": std_res.duration_ms,
             "llm_turns": std_res.llm_turns,
@@ -405,12 +496,64 @@ async def run_benchmark(
             "total_tokens": std_res.total_tokens,
             "tool_calls_count": std_res.tool_calls_count,
             "raw_tool_bytes": std_res.raw_tool_bytes,
+            "rate_limit_retries": std_res.rate_limit_retries,
+            "rate_limit_sleep_sec": std_res.rate_limit_sleep_sec,
             "prefix_hash": std_res.prefix_hash,
             "prefix_stable": std_res.prefix_stable,
             "turn_timeline": std_res.turn_timeline,
             "final_text": std_text,
             "accuracy": std_acc,
-        },
+        }
+    else:
+        assert std_error is not None
+        total_checks = len(SCENARIOS[scenario]["ground_truth"])
+        std_acc = {
+            "score": 0,
+            "total": total_checks,
+            "label": f"0/{total_checks} (HTTP {std_error_status})",
+            "passed": False,
+            "matched": [],
+            "missing": [label for label, _ in SCENARIOS[scenario]["ground_truth"]],
+            "has_na": False,
+        }
+        speedup = None
+        token_reduction_pct = None
+        turns_saved = None
+        kill_gate_passed = False
+        standard_block = {
+            "mode_used": f"FAILED (HTTP {std_error_status})",
+            "error": std_error,
+            "error_status": std_error_status,
+            "wall_clock_sec": round(std_elapsed_ms / 1000.0, 3),
+            "duration_ms": std_elapsed_ms,
+            "llm_turns": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+            "tool_calls_count": 0,
+            "raw_tool_bytes": 0,
+            "rate_limit_retries": int(std_retry_stats["retries"]),
+            "rate_limit_sleep_sec": round(std_retry_stats["sleep_sec"], 2),
+            "prefix_hash": "",
+            "prefix_stable": False,
+            "turn_timeline": [],
+            "final_text": "",
+            "accuracy": std_acc,
+        }
+
+    return {
+        "timestamp": time.time(),
+        "scenario": scenario,
+        "num_ctx": num_ctx,
+        "upstream_source": upstream_source,
+        "is_live_ollama": use_live_upstream and is_local,
+        "is_live_upstream": use_live_upstream,
+        "model": target_model,
+        "sandbox_docker_available": docker_ok,
+        "sandbox_image_present": image_ok,
+        "sandbox_warm_pool_ready": warm_ready,
+        "sandbox_info": docker_info,
+        "standard": standard_block,
         "ptc": {
             "mode_used": ptc_res.mode_used,
             "wall_clock_sec": round(ptc_sec, 3),
@@ -421,6 +564,8 @@ async def run_benchmark(
             "total_tokens": ptc_res.total_tokens,
             "tool_calls_count": ptc_res.tool_calls_count,
             "raw_tool_bytes": ptc_res.raw_tool_bytes,
+            "rate_limit_retries": ptc_res.rate_limit_retries,
+            "rate_limit_sleep_sec": ptc_res.rate_limit_sleep_sec,
             "sandbox_duration_ms": ptc_res.sandbox_duration_ms,
             "sandbox_stdout": ptc_res.sandbox_stdout,
             "sandbox_stderr": ptc_res.sandbox_stderr,
@@ -438,7 +583,7 @@ async def run_benchmark(
         "comparison": {
             "speedup_x": speedup,
             "token_reduction_pct": token_reduction_pct,
-            "turns_saved": std_res.llm_turns - ptc_res.llm_turns,
+            "turns_saved": turns_saved,
             "kill_gate_passed": kill_gate_passed,
             "kill_gate_criteria": ">=2.0x speedup AND >50% token reduction AND 100% PTC accuracy (no N/A)",
         },
@@ -447,10 +592,15 @@ async def run_benchmark(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Benchmark Standard Loop vs. LocalPTC")
-    parser.add_argument("--mode", choices=["auto", "mock", "ollama"], default="auto")
+    parser.add_argument("--mode", choices=["auto", "mock", "ollama", "openai"], default="auto")
     parser.add_argument("--scenario", choices=sorted(SCENARIOS), default="parallel")
     parser.add_argument("--model", default=None)
-    parser.add_argument("--num-ctx", type=int, default=8192, help="Ollama context window (options.num_ctx)")
+    parser.add_argument(
+        "--num-ctx",
+        type=int,
+        default=8192,
+        help="Ollama context window (options.num_ctx; sent only for localhost endpoints)",
+    )
     parser.add_argument("--json", action="store_true", help="Output raw JSON report")
     args = parser.parse_args()
 
@@ -488,21 +638,36 @@ def main() -> int:
     print(f"{'Tool Calls Executed':<28} {std['tool_calls_count']:>20} {ptc['tool_calls_count']:>20}")
     print(f"{'Sandbox Duration (ms)':<28} {'—':>20} {ptc['sandbox_duration_ms']:>20.1f}")
     print(f"{'Accuracy':<28} {std['accuracy']['label']:>20} {ptc['accuracy']['label']:>20}")
+    std_429 = f"{std['rate_limit_retries']} ({std['rate_limit_sleep_sec']:.1f}s)"
+    ptc_429 = f"{ptc['rate_limit_retries']} ({ptc['rate_limit_sleep_sec']:.1f}s)"
+    print(f"{'429 Retries (sleep)':<28} {std_429:>20} {ptc_429:>20}")
     print(f"{'Prefix Cache Stable':<28} {str(std['prefix_stable']):>20} {str(ptc['prefix_stable']):>20}")
     print("-" * 76)
-    print(f"Speedup:          {cmp_['speedup_x']}x")
-    print(f"Token reduction:  {cmp_['token_reduction_pct']}%")
-    print(f"LLM turns saved:  {cmp_['turns_saved']}")
+    if std.get("error"):
+        print(f"STD status:       {std['error']}")
+        print("Speedup:          N/A (Standard Loop failed)")
+        print("Token reduction:  N/A (Standard Loop failed)")
+        print("LLM turns saved:  N/A (Standard Loop failed)")
+    else:
+        print(f"Speedup:          {cmp_['speedup_x']}x")
+        print(f"Token reduction:  {cmp_['token_reduction_pct']}%")
+        print(f"LLM turns saved:  {cmp_['turns_saved']}")
     print(
         f"Accuracy gate:    STD={'PASS' if std['accuracy']['passed'] else 'FAIL'} "
         f"({std['accuracy']['label']}) | PTC={'PASS' if ptc['accuracy']['passed'] else 'FAIL'} "
         f"({ptc['accuracy']['label']})"
     )
-    if std["accuracy"]["missing"]:
+    if std["accuracy"]["missing"] and not std.get("error"):
         print(f"  STD missing:    {', '.join(std['accuracy']['missing'])}")
     if ptc["accuracy"]["missing"]:
         print(f"  PTC missing:    {', '.join(ptc['accuracy']['missing'])}")
-    print(f"Kill gate (>=2x, >50% tok, 100% acc): {'PASS' if cmp_['kill_gate_passed'] else 'FAIL'}")
+    if std.get("error"):
+        print(
+            f"Kill gate:        N/A (Standard Loop {std['error']}; "
+            f"PTC {'PASS' if ptc['accuracy']['passed'] else 'FAIL'} on accuracy)"
+        )
+    else:
+        print(f"Kill gate (>=2x, >50% tok, 100% acc): {'PASS' if cmp_['kill_gate_passed'] else 'FAIL'}")
     if ptc.get("fallback_reason"):
         print(f"Fallback reason:  {ptc['fallback_reason']}")
     if ptc["tool_calls_count"] == 0:

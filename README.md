@@ -2,6 +2,10 @@
 
 Drop-in FastAPI proxy bringing Python Programmatic Tool Calling (PTC), stateful `/v1/responses` + `/v1/responses/compact`, and KV-cache-safe prompt canonicalization to local LLMs (Ollama, vLLM, llama.cpp).
 
+> **Proof on live `openai/gpt-oss-20b` (Groq):** On both `parallel` (5 noisy tools) and `chained` (7 dependent tools), Standard Loop hit HTTP `429` rate limits and **crashed with `HTTP 413 Payload Too Large` (`0/5` accuracy)**. LocalPTC completed both in **`2` LLM turns, `0` retries, `~2.7k` tokens, `3.1–3.6 s`, and `5/5` accuracy** inside a hardened single-use Docker sandbox.
+
+![LocalPTC vs. Standard Loop on Groq openai/gpt-oss-20b: Standard Loop hits 429 rate limits and HTTP 413 Payload Too Large while LocalPTC finishes in 3.613s with 5/5 accuracy](docs/assets/groq-gpt-oss-20b-parallel.png)
+
 ## Architecture
 
 ```mermaid
@@ -23,6 +27,24 @@ Every generated script runs inside an ephemeral non-root container (`--network=n
 
 ## Verified Benchmarks
 
+### Live OpenAI-Compatible API (`openai/gpt-oss-20b @ api.groq.com`, warm Docker sandbox pool)
+
+| Scenario | Run | Wall-Clock | LLM Turns | Total Tokens | Tool Calls | 429 Retries (Sleep) | Sandbox | Accuracy | Prefix Stable | Notes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | --- |
+| `parallel` (5 noisy tools, 3.8–4.7 KB JSON each) | Standard Loop | `77.124 s` | `0` | `0` *(failed)* | `0` | `2 (73.0s)` | — | `0/5` | `False` | **FAILED (`HTTP 413 Payload Too Large`)** |
+| `parallel` (5 noisy tools, 3.8–4.7 KB JSON each) | **LocalPTC** | **`3.613 s`** | **`2`** | **`2,736`** *(1,439 in / 1,297 out)* | **`5`** | **`0 (0.0s)`** | `1,122.6 ms` | **`5/5`** | `True` | Completed cleanly in 2 turns |
+| `chained` (7 dependent tools: `list_repos` → filter active → `fetch_issue` + `query_metrics` per repo) | Standard Loop | `38.230 s` | `0` | `0` *(failed)* | `0` | `1 (35.0s)` | — | `0/5` | `False` | **FAILED (`HTTP 413 Payload Too Large`)** |
+| `chained` (7 dependent tools: `list_repos` → filter active → `fetch_issue` + `query_metrics` per repo) | **LocalPTC** | **`3.071 s`** | **`2`** | **`2,642`** *(1,470 in / 1,172 out)* | **`7`** | **`0 (0.0s)`** | `841.1 ms` | **`5/5`** | `True` | Completed cleanly in 2 turns |
+
+Distilled sandbox `stdout` from the `parallel` run:
+```text
+doc_id=doc-kv-01
+severity=P1
+estimated_monthly_usd=1058.5
+p99_latency_ms=486.75
+active_repo_count=3
+```
+
 ### Live Local GPU (`GTX 1650 4 GB VRAM`, `num_ctx=8192`, live Docker sandbox)
 
 | Run | Mode / Scenario | Wall-Clock | Total Tokens | Tool Calls | Sandbox | Accuracy | Notes |
@@ -37,15 +59,6 @@ Every generated script runs inside an ephemeral non-root container (`--network=n
 | Scenario | Standard Loop (Warm Pool) | LocalPTC (Warm Pool) | Speedup | Token Reduction | Accuracy |
 | --- | --- | --- | ---: | ---: | ---: |
 | `chained` (7 tools, 8 vs. 2 turns) | `12.35 s` / `55,256 tok` | `5.26 s` / `1,597 tok` | **`2.35×`** | **`97.1%`** | **`5/5`** |
-
-## Live 32B/70B Chained Benchmark (Coming Next)
-
-Placeholder for the upcoming live 32B/70B OpenAI-compatible run (e.g., Groq) comparing Standard Sequential Loop vs. LocalPTC on `--scenario chained`:
-
-| Model / Provider | Mode / Scenario | Wall-Clock | Total Tokens | Tool Calls | Sandbox | Accuracy |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| _TBD (32B/70B)_ | Standard Loop (`chained`) | — | — | — | — | — |
-| _TBD (32B/70B)_ | **LocalPTC** (`chained`) | — | — | — | — | — |
 
 ## Key Engineering Lessons
 

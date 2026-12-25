@@ -319,3 +319,65 @@ async def test_ptc_turn1_nudge_retry_recovers_script() -> None:
     assert res.sandbox_stdout == "doc-kv-01"
     assert res.turn1_raw_output == "I can look up the docs and pricing for you right away."
     assert any(t["kind"] == "ptc_nudge_retry" for t in res.turn_timeline)
+
+
+@pytest.mark.asyncio
+async def test_default_upstream_chat_retries_429_with_header_and_backoff(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import httpx
+
+    from api.ptc.orchestrator import default_upstream_chat
+
+    sleeps: list[float] = []
+    attempts = 0
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    class FakeClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> FakeClient:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def post(self, url: str, headers: dict[str, str], json: dict[str, Any]) -> httpx.Response:
+            nonlocal attempts
+            attempts += 1
+            req = httpx.Request("POST", url)
+            if attempts == 1:
+                return httpx.Response(429, headers={"Retry-After": "3"}, request=req)
+            if attempts == 2:
+                return httpx.Response(429, request=req)
+            if attempts == 3:
+                return httpx.Response(429, request=req)
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"role": "assistant", "content": "ok"}}]},
+                request=req,
+            )
+
+    monkeypatch.setattr("api.ptc.orchestrator.asyncio.sleep", fake_sleep)
+    monkeypatch.setattr("api.ptc.orchestrator.httpx.AsyncClient", FakeClient)
+
+    stats: dict[str, float] = {}
+    out = await default_upstream_chat(
+        {"model": "test", "messages": [{"role": "user", "content": "hi"}]},
+        base_url="https://api.example.com/v1",
+        api_key="test-key",
+        retry_stats=stats,
+    )
+    assert out["choices"][0]["message"]["content"] == "ok"
+    assert attempts == 4
+    # attempt 0 -> Retry-After: 3, attempt 1 -> backoff 10s, attempt 2 -> backoff 20s
+    assert sleeps == [3.0, 10.0, 20.0]
+    assert stats["retries"] == 3
+    assert stats["sleep_sec"] == 33.0
+    printed = capsys.readouterr().out
+    assert "[429 rate-limit, retrying in 3s...]" in printed
+    assert "[429 rate-limit, retrying in 10s...]" in printed
+    assert "[429 rate-limit, retrying in 20s...]" in printed

@@ -12,6 +12,8 @@ Supports:
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import copy
 import json
 import re
@@ -164,6 +166,8 @@ class OrchestratorResult:
     tool_calls_count: int = 0
     tool_cache_hits: int = 0
     raw_tool_bytes: int = 0
+    rate_limit_retries: int = 0
+    rate_limit_sleep_sec: float = 0.0
     fallback_reason: str | None = None
     self_healed: bool = False
     trace_id: str = field(default_factory=lambda: f"trc_{uuid.uuid4().hex[:12]}")
@@ -193,19 +197,53 @@ def _build_cached_dispatcher(
     return _dispatch
 
 
+_ACTIVE_RETRY_STATS: contextvars.ContextVar[dict[str, float] | None] = contextvars.ContextVar(
+    "_localptc_retry_stats", default=None
+)
+
+
+def _parse_retry_after(header_value: str | None, attempt: int) -> float:
+    """Parse numeric Retry-After seconds, else exponential backoff (5s, 10s, 20s)."""
+    if header_value:
+        try:
+            parsed = float(header_value.strip())
+            if parsed >= 0:
+                return parsed
+        except ValueError:
+            pass
+    return float(5 * (2 ** attempt))
+
+
 async def default_upstream_chat(
     payload: dict[str, Any],
     *,
     base_url: str | None = None,
     api_key: str | None = None,
     timeout_sec: float | None = None,
+    max_429_retries: int = 3,
+    retry_stats: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     url = f"{(base_url or settings.UPSTREAM_BASE_URL).rstrip('/')}/chat/completions"
-    headers = {"Authorization": f"Bearer {api_key or settings.UPSTREAM_API_KEY}"}
+    key = settings.UPSTREAM_API_KEY if api_key is None else api_key
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
     async with httpx.AsyncClient(timeout=timeout_sec or settings.UPSTREAM_TIMEOUT_SEC) as client:
-        resp = await client.post(url, headers=headers, json=payload)
-        resp.raise_for_status()
-        return resp.json()
+        for attempt in range(max_429_retries + 1):
+            resp = await client.post(url, headers=headers, json=payload)
+            if resp.status_code == 429 and attempt < max_429_retries:
+                wait_sec = _parse_retry_after(resp.headers.get("Retry-After"), attempt)
+                print(
+                    f"[429 rate-limit, retrying in {wait_sec:g}s...]",
+                    flush=True,
+                )
+                for bucket in (retry_stats, _ACTIVE_RETRY_STATS.get()):
+                    if bucket is not None:
+                        bucket["retries"] = bucket.get("retries", 0) + 1
+                        bucket["sleep_sec"] = bucket.get("sleep_sec", 0.0) + wait_sec
+                await asyncio.sleep(wait_sec)
+                continue
+            resp.raise_for_status()
+            return resp.json()
+    raise RuntimeError("Exceeded retry loop unexpectedly")
 
 
 def _extract_usage(resp: dict[str, Any], req_messages: list[dict[str, Any]]) -> tuple[int, int]:
@@ -248,6 +286,18 @@ def _strip_tool_extensions(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return cleaned
 
 
+async def _call_llm_tracked(
+    llm_call: LLMChatCallable,
+    payload: dict[str, Any],
+    retry_stats: dict[str, float],
+) -> dict[str, Any]:
+    token = _ACTIVE_RETRY_STATS.set(retry_stats)
+    try:
+        return await llm_call(payload)
+    finally:
+        _ACTIVE_RETRY_STATS.reset(token)
+
+
 async def run_standard_loop(
     request_body: dict[str, Any],
     *,
@@ -281,6 +331,7 @@ async def run_standard_loop(
     tool_calls_count = 0
     cache_hits = 0
     raw_tool_bytes = 0
+    retry_stats: dict[str, float] = {"retries": 0.0, "sleep_sec": 0.0}
     timeline: list[dict[str, Any]] = []
     last_resp: dict[str, Any] = {}
 
@@ -294,7 +345,7 @@ async def run_standard_loop(
         if tools:
             payload["tools"] = tools
 
-        resp = await llm_call(payload)
+        resp = await _call_llm_tracked(llm_call, payload, retry_stats)
         last_resp = resp
         in_tok, out_tok = _extract_usage(resp, messages)
         total_in += in_tok
@@ -363,6 +414,8 @@ async def run_standard_loop(
         tool_calls_count=tool_calls_count,
         tool_cache_hits=cache_hits,
         raw_tool_bytes=raw_tool_bytes,
+        rate_limit_retries=int(retry_stats["retries"]),
+        rate_limit_sleep_sec=round(retry_stats["sleep_sec"], 2),
         fallback_reason=fallback_reason,
         trace_id=trace_id,
         turn_timeline=timeline,
@@ -426,6 +479,7 @@ async def run_ptc_request(
     total_in = 0
     total_out = 0
     llm_turns = 0
+    retry_stats: dict[str, float] = {"retries": 0.0, "sleep_sec": 0.0}
     timeline: list[dict[str, Any]] = []
 
     base_payload = {
@@ -436,7 +490,7 @@ async def run_ptc_request(
     llm_turns += 1
     turn_start = time.perf_counter()
     first_payload = {**base_payload, "messages": messages}
-    first_resp = await llm_call(first_payload)
+    first_resp = await _call_llm_tracked(llm_call, first_payload, retry_stats)
     in_tok, out_tok = _extract_usage(first_resp, messages)
     total_in += in_tok
     total_out += out_tok
@@ -470,7 +524,9 @@ async def run_ptc_request(
         )
         llm_turns += 1
         t_nudge = time.perf_counter()
-        latest_resp = await llm_call({**base_payload, "messages": nudge_messages})
+        latest_resp = await _call_llm_tracked(
+            llm_call, {**base_payload, "messages": nudge_messages}, retry_stats
+        )
         n_in, n_out = _extract_usage(latest_resp, nudge_messages)
         total_in += n_in
         total_out += n_out
@@ -500,6 +556,8 @@ async def run_ptc_request(
             prefix_stable=canon.stable,
             relocated_items=canon.relocated_items,
             turn1_raw_output=first_text,
+            rate_limit_retries=int(retry_stats["retries"]),
+            rate_limit_sleep_sec=round(retry_stats["sleep_sec"], 2),
             trace_id=trace_id,
             turn_timeline=timeline,
         )
@@ -541,7 +599,9 @@ async def run_ptc_request(
             }
         )
         t_rep = time.perf_counter()
-        rep_resp = await llm_call({**base_payload, "messages": repair_messages})
+        rep_resp = await _call_llm_tracked(
+            llm_call, {**base_payload, "messages": repair_messages}, retry_stats
+        )
         r_in, r_out = _extract_usage(rep_resp, repair_messages)
         total_in += r_in
         total_out += r_out
@@ -604,6 +664,10 @@ async def run_ptc_request(
         fallback.sandbox_stderr = sbx_result.stderr
         fallback.sandbox_duration_ms = sbx_result.duration_ms
         fallback.sandbox_attempts = sbx_result.attempts
+        fallback.rate_limit_retries += int(retry_stats["retries"])
+        fallback.rate_limit_sleep_sec = round(
+            fallback.rate_limit_sleep_sec + retry_stats["sleep_sec"], 2
+        )
         fallback.turn_timeline = timeline + fallback.turn_timeline
         fallback.duration_ms = round((time.perf_counter() - t0) * 1000, 2)
         if trace_cb is not None:
@@ -632,7 +696,9 @@ async def run_ptc_request(
 
     llm_turns += 1
     t_fin = time.perf_counter()
-    final_resp = await llm_call({**base_payload, "messages": final_messages})
+    final_resp = await _call_llm_tracked(
+        llm_call, {**base_payload, "messages": final_messages}, retry_stats
+    )
     f_in, f_out = _extract_usage(final_resp, final_messages)
     total_in += f_in
     total_out += f_out
@@ -666,6 +732,8 @@ async def run_ptc_request(
         tool_calls_count=len(sbx_result.tool_calls),
         tool_cache_hits=sbx_result.tool_cache_hits,
         raw_tool_bytes=sbx_result.total_raw_tool_bytes,
+        rate_limit_retries=int(retry_stats["retries"]),
+        rate_limit_sleep_sec=round(retry_stats["sleep_sec"], 2),
         self_healed=(sbx_result.attempts > 1),
         trace_id=trace_id,
         turn_timeline=timeline,
