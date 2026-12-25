@@ -4,23 +4,38 @@
 
 :root {
   color-scheme: dark;
+  --bg-canvas: #000000;
+  --bg-surface: #0a0a0a;
+  --border-hairline: #222222;
+  --text-primary: #ededed;
+  --text-secondary: #a0a0a0;
+  --text-muted: #666666;
 }
 
+html,
 body {
-  background-color: #090b10;
-  color: #e6edf3;
+  background-color: #000000;
+  color: #ededed;
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  overflow-x: hidden;
 }
 
-/* Subtle custom scrollbars for code & trace panels */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Minimal monochrome scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 ::-webkit-scrollbar-track {
-  background: #0d1117;
+  background: #0a0a0a;
 }
 ::-webkit-scrollbar-thumb {
-  background: #273042;
+  background: #2a2a2a;
   border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #404040;
 }

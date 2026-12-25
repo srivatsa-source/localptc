@@ -1,19 +1,6 @@
 "use client";
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import {
-  Activity,
-  AlertTriangle,
-  CheckCircle2,
-  Cpu,
-  Play,
-  ShieldCheck,
-  Sparkles,
-  Terminal,
-  Timer,
-  XCircle,
-  Zap,
-} from "lucide-react";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 const WS_URL = process.env.NEXT_PUBLIC_WS_URL || "ws://localhost:8000/ws/traces";
@@ -61,9 +48,19 @@ interface AccuracyInfo {
   passed: boolean;
 }
 
+interface TimelineStep {
+  turn: number;
+  kind: string;
+  input_tokens: number;
+  output_tokens: number;
+  duration_ms: number;
+  tools_called?: string[];
+}
+
 interface ArmMetrics {
   mode_used: string;
   error?: string | null;
+  error_status?: number | null;
   wall_clock_sec: number;
   duration_ms: number;
   llm_turns: number;
@@ -77,6 +74,7 @@ interface ArmMetrics {
   generated_code?: string | null;
   accuracy?: AccuracyInfo;
   prefix_stable?: boolean;
+  turn_timeline?: TimelineStep[];
 }
 
 interface BenchmarkReport {
@@ -95,13 +93,15 @@ interface BenchmarkReport {
   };
 }
 
-interface LiveStep {
+interface StdRow {
   id: string;
+  turn?: number;
+  toolName?: string;
   label: string;
-  badge?: string;
+  sizeText?: string;
   tokens?: number;
   ms?: number;
-  kind: "turn" | "tool" | "error";
+  isError?: boolean;
 }
 
 interface LiveEventLog {
@@ -117,26 +117,65 @@ interface HealthInfo {
   sandbox?: { docker_available: boolean; image_present: boolean };
 }
 
-function badgeClass(eventType: string): string {
-  switch (eventType) {
-    case "bench_start":
-      return "bg-sky-500/20 text-sky-200 ring-sky-400/40";
-    case "turn_progress":
-      return "bg-amber-500/20 text-amber-200 ring-amber-400/40";
-    case "tool_call":
-      return "bg-violet-500/20 text-violet-200 ring-violet-400/40";
-    case "sandbox_start":
-      return "bg-cyan-500/20 text-cyan-200 ring-cyan-400/40";
-    case "sandbox_done":
-      return "bg-emerald-500/20 text-emerald-200 ring-emerald-400/40";
-    case "arm_complete":
-    case "bench_complete":
-      return "bg-emerald-500/25 text-emerald-100 ring-emerald-400/50";
-    case "bench_error":
-      return "bg-rose-500/25 text-rose-100 ring-rose-400/50";
-    default:
-      return "bg-slate-700/70 text-slate-200 ring-slate-500/40";
+function buildRowsFromArm(arm: ArmMetrics): StdRow[] {
+  const timeline = arm.turn_timeline || [];
+  if (timeline.length > 0) {
+    const avgKb =
+      arm.tool_calls_count > 0 && arm.raw_tool_bytes > 0
+        ? (arm.raw_tool_bytes / arm.tool_calls_count / 1024).toFixed(1)
+        : null;
+    const rows: StdRow[] = timeline.map((step, idx) => {
+      const tools = step.tools_called || [];
+      const isFinal = tools.length === 0;
+      const toolText = isFinal ? "final answer" : tools.join(", ");
+      const sizeText = !isFinal && avgKb ? `+${avgKb} KB raw JSON` : undefined;
+      return {
+        id: `syn-${step.turn}-${idx}`,
+        turn: step.turn,
+        toolName: isFinal ? undefined : tools[0],
+        label: `Turn ${step.turn} · ${toolText}`,
+        sizeText,
+        tokens: step.input_tokens + step.output_tokens,
+        ms: step.duration_ms,
+      };
+    });
+    if (arm.error) {
+      rows.push({
+        id: "syn-err",
+        label: arm.error,
+        isError: true,
+      });
+    }
+    return rows;
   }
+
+  if (arm.error) {
+    return [{ id: "syn-err-only", label: arm.error, isError: true }];
+  }
+
+  if (arm.llm_turns > 0 || arm.tool_calls_count > 0) {
+    const totalKb = arm.raw_tool_bytes > 0 ? ` · ${(arm.raw_tool_bytes / 1024).toFixed(1)} KB raw JSON` : "";
+    return [
+      {
+        id: "syn-summary",
+        label: `${arm.llm_turns} round-trips · ${arm.tool_calls_count} tool calls${totalKb}`,
+        tokens: arm.total_tokens,
+        ms: arm.duration_ms,
+      },
+    ];
+  }
+
+  return [];
+}
+
+function inferPresetLabel(rep: BenchmarkReport): string {
+  if (!rep.is_live_ollama && rep.scenario === "chained") {
+    return "Mock 7B Chained (Fast Demo)";
+  }
+  if (rep.is_live_ollama && rep.model) {
+    return `Ollama: ${rep.model} (${rep.scenario === "parallel" ? "Parallel" : "Chained"})`;
+  }
+  return rep.upstream_source || rep.model;
 }
 
 export default function DashboardPage() {
@@ -147,17 +186,18 @@ export default function DashboardPage() {
   const [wsConnected, setWsConnected] = useState(false);
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [report, setReport] = useState<BenchmarkReport | null>(null);
+  const [showingLabel, setShowingLabel] = useState<string | null>(null);
 
-  // Live Standard arm state
+  // Standard arm state
   const [stdRunning, setStdRunning] = useState(false);
   const [stdElapsedSec, setStdElapsedSec] = useState(0);
   const [stdTokens, setStdTokens] = useState(0);
   const [stdTurns, setStdTurns] = useState(0);
   const [stdTools, setStdTools] = useState(0);
-  const [stdSteps, setStdSteps] = useState<LiveStep[]>([]);
+  const [stdRows, setStdRows] = useState<StdRow[]>([]);
   const [stdError, setStdError] = useState<string | null>(null);
 
-  // Live PTC arm state
+  // LocalPTC arm state
   const [ptcRunning, setPtcRunning] = useState(false);
   const [ptcElapsedSec, setPtcElapsedSec] = useState(0);
   const [ptcTokens, setPtcTokens] = useState(0);
@@ -169,30 +209,86 @@ export default function DashboardPage() {
   const [ptcSandboxState, setPtcSandboxState] = useState<"idle" | "running" | "done" | "error">("idle");
   const [ptcAccuracy, setPtcAccuracy] = useState<AccuracyInfo | null>(null);
 
-  // Compact live event log
+  // Footer trace drawer
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const [eventLogs, setEventLogs] = useState<LiveEventLog[]>([]);
-  const logContainerRef = useRef<HTMLDivElement | null>(null);
+  const drawerScrollRef = useRef<HTMLDivElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const stdStartRef = useRef<number | null>(null);
   const ptcStartRef = useRef<number | null>(null);
   const eventSeqRef = useRef(0);
+  const stdRowsRef = useRef<StdRow[]>([]);
+
+  useEffect(() => {
+    stdRowsRef.current = stdRows;
+  }, [stdRows]);
+
+  const clearDisplay = useCallback(() => {
+    setError(null);
+    setReport(null);
+    setRaceStarted(false);
+    setShowingLabel(null);
+    setStdRunning(false);
+    setStdElapsedSec(0);
+    setStdTokens(0);
+    setStdTurns(0);
+    setStdTools(0);
+    setStdRows([]);
+    setStdError(null);
+    setPtcRunning(false);
+    setPtcElapsedSec(0);
+    setPtcTokens(0);
+    setPtcTurns(0);
+    setPtcTools(0);
+    setPtcCode("");
+    setPtcStdout("");
+    setPtcSandboxMs(0);
+    setPtcSandboxState("idle");
+    setPtcAccuracy(null);
+    stdStartRef.current = null;
+    ptcStartRef.current = null;
+  }, []);
+
+  const hydrateFromReport = useCallback((rep: BenchmarkReport) => {
+    setReport(rep);
+    setRaceStarted(true);
+    setShowingLabel(inferPresetLabel(rep));
+    setStdElapsedSec(rep.standard.wall_clock_sec);
+    setStdTokens(rep.standard.total_tokens);
+    setStdTurns(rep.standard.llm_turns);
+    setStdTools(rep.standard.tool_calls_count);
+    setStdError(rep.standard.error || null);
+    setStdRows((prev) => {
+      if (prev.length > 0 && !prev.every((r) => r.id.startsWith("syn-"))) {
+        return prev;
+      }
+      return buildRowsFromArm(rep.standard);
+    });
+    setPtcElapsedSec(rep.ptc.wall_clock_sec);
+    setPtcTokens(rep.ptc.total_tokens);
+    setPtcTurns(rep.ptc.llm_turns);
+    setPtcTools(rep.ptc.tool_calls_count);
+    setPtcCode(rep.ptc.generated_code || "");
+    setPtcStdout(rep.ptc.sandbox_stdout || "");
+    setPtcSandboxMs(rep.ptc.sandbox_duration_ms || 0);
+    setPtcAccuracy(rep.ptc.accuracy || null);
+    setPtcSandboxState(rep.ptc.sandbox_duration_ms ? "done" : "idle");
+  }, []);
 
   const pushLog = useCallback((eventType: string, arm: string, summary: string) => {
     eventSeqRef.current += 1;
-    const now = new Date();
-    const ts = now.toTimeString().slice(0, 8);
+    const ts = new Date().toTimeString().slice(0, 8);
     setEventLogs((prev) =>
-      [...prev, { id: `evt-${eventSeqRef.current}`, event_type: eventType, arm, summary, ts }].slice(-60)
+      [...prev, { id: `evt-${eventSeqRef.current}`, event_type: eventType, arm, summary, ts }].slice(-80)
     );
   }, []);
 
   useEffect(() => {
-    if (logContainerRef.current) {
-      logContainerRef.current.scrollTop = logContainerRef.current.scrollHeight;
+    if (drawerOpen && drawerScrollRef.current) {
+      drawerScrollRef.current.scrollTop = drawerScrollRef.current.scrollHeight;
     }
-  }, [eventLogs]);
+  }, [eventLogs, drawerOpen]);
 
-  // Smooth 50ms ticking stopwatches for both cards
   useEffect(() => {
     if (!stdRunning && !ptcRunning) return;
     const id = setInterval(() => {
@@ -223,23 +319,7 @@ export default function DashboardPage() {
 
       if (et === "snapshot") {
         if (msg.latest_benchmark) {
-          const snap = msg.latest_benchmark as BenchmarkReport;
-          setReport(snap);
-          setRaceStarted(true);
-          setStdElapsedSec(snap.standard.wall_clock_sec);
-          setStdTokens(snap.standard.total_tokens);
-          setStdTurns(snap.standard.llm_turns);
-          setStdTools(snap.standard.tool_calls_count);
-          setStdError(snap.standard.error || null);
-          setPtcElapsedSec(snap.ptc.wall_clock_sec);
-          setPtcTokens(snap.ptc.total_tokens);
-          setPtcTurns(snap.ptc.llm_turns);
-          setPtcTools(snap.ptc.tool_calls_count);
-          setPtcCode(snap.ptc.generated_code || "");
-          setPtcStdout(snap.ptc.sandbox_stdout || "");
-          setPtcSandboxMs(snap.ptc.sandbox_duration_ms || 0);
-          setPtcAccuracy(snap.ptc.accuracy || null);
-          setPtcSandboxState(snap.ptc.sandbox_duration_ms ? "done" : "idle");
+          hydrateFromReport(msg.latest_benchmark as BenchmarkReport);
         }
         return;
       }
@@ -248,7 +328,7 @@ export default function DashboardPage() {
         setRaceStarted(true);
         setStdRunning(true);
         stdStartRef.current = performance.now();
-        pushLog(et, "system", `${String(msg.model)} · ${String(msg.scenario)} (${String(msg.upstream_source)})`);
+        pushLog(et, "sys", `${String(msg.model)} · ${String(msg.scenario)}`);
         return;
       }
 
@@ -262,17 +342,22 @@ export default function DashboardPage() {
           setStdTurns(turn);
           setStdTokens(runTok);
           const toolsCalled = Array.isArray(msg.tools_called) ? (msg.tools_called as string[]) : [];
-          setStdSteps((prev) => [
+          const label =
+            toolsCalled.length > 0
+              ? `Turn ${turn} · ${toolsCalled.join(", ")}`
+              : `Turn ${turn} · final answer`;
+          setStdRows((prev) => [
             ...prev,
             {
               id: `std-t-${turn}-${prev.length}`,
-              kind: "turn",
-              label: toolsCalled.length ? `Turn ${turn}: call ${toolsCalled.join(", ")}` : `Turn ${turn}: final answer`,
+              turn,
+              toolName: toolsCalled[0],
+              label,
               tokens: runTok,
               ms: durMs,
             },
           ]);
-          pushLog(et, "standard", `T${turn} ${kind} · ${runTok.toLocaleString()} tok · ${durMs.toFixed(0)}ms`);
+          pushLog(et, "std", `Turn ${turn} ${kind} · ${runTok.toLocaleString()} tok · ${durMs.toFixed(0)}ms`);
         } else if (arm === "ptc") {
           if (!ptcStartRef.current) {
             ptcStartRef.current = performance.now();
@@ -283,7 +368,7 @@ export default function DashboardPage() {
           if (typeof msg.generated_code === "string" && msg.generated_code) {
             setPtcCode(msg.generated_code);
           }
-          pushLog(et, "ptc", `T${turn} ${kind} · ${runTok.toLocaleString()} tok · ${durMs.toFixed(0)}ms`);
+          pushLog(et, "ptc", `Turn ${turn} ${kind} · ${runTok.toLocaleString()} tok · ${durMs.toFixed(0)}ms`);
         }
         return;
       }
@@ -295,19 +380,29 @@ export default function DashboardPage() {
         const idx = Number(msg.call_index || 0);
         if (arm === "standard") {
           setStdTools(idx);
-          setStdSteps((prev) => [
-            ...prev,
-            {
-              id: `std-tool-${idx}-${prev.length}`,
-              kind: "tool",
-              label: `← ${name}() returned noisy JSON`,
-              badge: `+${kb.toFixed(1)} KB`,
-            },
-          ]);
+          // Attach raw JSON byte size onto the matching turn row if present, else append
+          setStdRows((prev) => {
+            for (let i = prev.length - 1; i >= 0; i--) {
+              if (prev[i].toolName === name && !prev[i].sizeText) {
+                const updated = [...prev];
+                updated[i] = { ...updated[i], sizeText: `+${kb.toFixed(1)} KB raw JSON` };
+                return updated;
+              }
+            }
+            return [
+              ...prev,
+              {
+                id: `std-tool-${idx}-${prev.length}`,
+                toolName: name,
+                label: `Tool ${idx} · ${name}`,
+                sizeText: `+${kb.toFixed(1)} KB raw JSON`,
+              },
+            ];
+          });
         } else if (arm === "ptc") {
           setPtcTools(idx);
         }
-        pushLog(et, arm, `${name}() (+${kb.toFixed(1)} KB raw)`);
+        pushLog(et, arm === "standard" ? "std" : "ptc", `${name}() (+${kb.toFixed(1)} KB)`);
         return;
       }
 
@@ -318,7 +413,7 @@ export default function DashboardPage() {
         }
         setPtcSandboxState("running");
         if (typeof msg.code === "string" && msg.code) setPtcCode(msg.code);
-        pushLog(et, "ptc", "Docker sandbox launched (--network=none --read-only)");
+        pushLog(et, "ptc", "sandbox started (--network=none --read-only)");
         return;
       }
 
@@ -331,11 +426,7 @@ export default function DashboardPage() {
         setPtcTools(calls);
         if (typeof msg.code === "string" && msg.code) setPtcCode(msg.code);
         if (typeof msg.stdout === "string") setPtcStdout(msg.stdout);
-        pushLog(
-          et,
-          "ptc",
-          `${ok ? "OK" : "ERROR"} · ${durMs.toFixed(1)}ms · ${calls} tools${msg.self_healed ? " (self-healed)" : ""}`
-        );
+        pushLog(et, "ptc", `sandbox ${ok ? "done" : "error"} · ${durMs.toFixed(0)}ms · ${calls} tools`);
         return;
       }
 
@@ -347,22 +438,37 @@ export default function DashboardPage() {
           setStdTurns(Number(msg.llm_turns || 0));
           setStdTokens(Number(msg.total_tokens || 0));
           setStdTools(Number(msg.tool_calls_count || 0));
-          if (msg.error) {
-            setStdError(String(msg.error));
-            setStdSteps((prev) => [
-              ...prev,
-              { id: "std-err", kind: "error", label: String(msg.error) },
-            ]);
+          const errStr = msg.error ? String(msg.error) : null;
+          if (errStr) setStdError(errStr);
+
+          // Never leave the left column stuck on "Waiting..."
+          if (stdRowsRef.current.length === 0) {
+            const rawBytes = Number(msg.raw_tool_bytes || 0);
+            const kbText = rawBytes > 0 ? ` · ${(rawBytes / 1024).toFixed(1)} KB raw JSON` : "";
+            if (errStr) {
+              setStdRows([{ id: "syn-arm-err", label: errStr, isError: true }]);
+            } else {
+              setStdRows([
+                {
+                  id: "syn-arm-done",
+                  label: `${Number(msg.llm_turns || 0)} round-trips · ${Number(msg.tool_calls_count || 0)} tool calls${kbText}`,
+                  tokens: Number(msg.total_tokens || 0),
+                  ms: Number(msg.wall_clock_sec || 0) * 1000,
+                },
+              ]);
+            }
+          } else if (errStr) {
+            setStdRows((prev) => [...prev, { id: "syn-arm-err", label: errStr, isError: true }]);
           }
-          // Immediately start PTC stopwatch
+
           ptcStartRef.current = performance.now();
           setPtcRunning(true);
           pushLog(
             et,
-            "standard",
-            msg.error
-              ? `${String(msg.error)} (${Number(msg.wall_clock_sec || 0).toFixed(2)}s)`
-              : `Done in ${Number(msg.wall_clock_sec || 0).toFixed(2)}s · ${Number(msg.total_tokens || 0).toLocaleString()} tok`
+            "std",
+            errStr
+              ? `${errStr} (${Number(msg.wall_clock_sec || 0).toFixed(2)}s)`
+              : `complete · ${Number(msg.wall_clock_sec || 0).toFixed(2)}s · ${Number(msg.total_tokens || 0).toLocaleString()} tok`
           );
         } else if (arm === "ptc") {
           setPtcRunning(false);
@@ -377,7 +483,7 @@ export default function DashboardPage() {
           pushLog(
             et,
             "ptc",
-            `Done in ${Number(msg.wall_clock_sec || 0).toFixed(2)}s · ${Number(msg.total_tokens || 0).toLocaleString()} tok`
+            `complete · ${Number(msg.wall_clock_sec || 0).toFixed(2)}s · ${Number(msg.total_tokens || 0).toLocaleString()} tok`
           );
         }
         return;
@@ -385,16 +491,16 @@ export default function DashboardPage() {
 
       if (et === "bench_complete") {
         const rep = msg as unknown as BenchmarkReport;
-        setReport(rep);
+        hydrateFromReport(rep);
         setStdRunning(false);
         setPtcRunning(false);
         setRunning(false);
         pushLog(
           et,
-          "system",
-          rep.comparison.speedup_x
-            ? `Complete · ${rep.comparison.speedup_x}x faster · ${rep.comparison.token_reduction_pct}% fewer tokens`
-            : "Complete"
+          "sys",
+          rep.comparison.speedup_x !== null
+            ? `done · ${rep.comparison.speedup_x}× faster · ${rep.comparison.token_reduction_pct}% tokens saved`
+            : "done"
         );
         return;
       }
@@ -405,10 +511,10 @@ export default function DashboardPage() {
         setStdRunning(false);
         setPtcRunning(false);
         setRunning(false);
-        pushLog(et, "system", errMsg);
+        pushLog(et, "sys", errMsg);
       }
     },
-    [pushLog]
+    [hydrateFromReport, pushLog]
   );
 
   useEffect(() => {
@@ -419,22 +525,18 @@ export default function DashboardPage() {
       try {
         const ws = new WebSocket(WS_URL);
         wsRef.current = ws;
-        ws.onopen = () => {
-          if (active) setWsConnected(true);
-        };
+        ws.onopen = () => active && setWsConnected(true);
         ws.onclose = () => {
           if (!active) return;
           setWsConnected(false);
           setTimeout(connect, 2500);
         };
-        ws.onerror = () => {
-          if (active) setWsConnected(false);
-        };
+        ws.onerror = () => active && setWsConnected(false);
         ws.onmessage = (evt) => {
           try {
             handleWsEvent(JSON.parse(evt.data));
           } catch {
-            // ignore malformed event
+            // ignore malformed frame
           }
         };
       } catch {
@@ -449,35 +551,24 @@ export default function DashboardPage() {
     };
   }, [handleWsEvent, loadHealth]);
 
+  const handlePresetChange = (nextId: PresetId) => {
+    setPresetId(nextId);
+    // Clear stale results immediately so displayed numbers never contradict selected preset
+    if (!running) {
+      clearDisplay();
+      setEventLogs([]);
+    }
+  };
+
   const runBenchmark = async () => {
     const preset = PRESETS.find((p) => p.id === presetId) || PRESETS[0];
-    setError(null);
-    setReport(null);
+    clearDisplay();
+    setEventLogs([]);
     setRaceStarted(true);
     setRunning(true);
-
-    // Reset both live race cards
+    setShowingLabel(preset.label);
     stdStartRef.current = performance.now();
-    ptcStartRef.current = null;
     setStdRunning(true);
-    setStdElapsedSec(0);
-    setStdTokens(0);
-    setStdTurns(0);
-    setStdTools(0);
-    setStdSteps([]);
-    setStdError(null);
-
-    setPtcRunning(false);
-    setPtcElapsedSec(0);
-    setPtcTokens(0);
-    setPtcTurns(0);
-    setPtcTools(0);
-    setPtcCode("");
-    setPtcStdout("");
-    setPtcSandboxMs(0);
-    setPtcSandboxState("idle");
-    setPtcAccuracy(null);
-    setEventLogs([]);
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 180_000);
@@ -506,21 +597,7 @@ export default function DashboardPage() {
         throw new Error(detail);
       }
       const data: BenchmarkReport = await res.json();
-      setReport(data);
-      setStdElapsedSec(data.standard.wall_clock_sec);
-      setStdTokens(data.standard.total_tokens);
-      setStdTurns(data.standard.llm_turns);
-      setStdTools(data.standard.tool_calls_count);
-      setStdError(data.standard.error || null);
-      setPtcElapsedSec(data.ptc.wall_clock_sec);
-      setPtcTokens(data.ptc.total_tokens);
-      setPtcTurns(data.ptc.llm_turns);
-      setPtcTools(data.ptc.tool_calls_count);
-      setPtcCode(data.ptc.generated_code || "");
-      setPtcStdout(data.ptc.sandbox_stdout || "");
-      setPtcSandboxMs(data.ptc.sandbox_duration_ms || 0);
-      setPtcAccuracy(data.ptc.accuracy || null);
-      setPtcSandboxState(data.ptc.sandbox_duration_ms ? "done" : "idle");
+      hydrateFromReport(data);
     } catch (err) {
       const msg =
         err instanceof Error
@@ -529,7 +606,7 @@ export default function DashboardPage() {
             : err.message
           : "Failed to run benchmark";
       setError(msg);
-      pushLog("bench_error", "system", msg);
+      pushLog("bench_error", "sys", msg);
     } finally {
       clearTimeout(timer);
       setStdRunning(false);
@@ -538,371 +615,359 @@ export default function DashboardPage() {
     }
   };
 
-  const maxTokenBar = Math.max(stdTokens, ptcTokens, 55000);
-  const stdTokenPct = stdTokens > 0 ? Math.min(100, (stdTokens / maxTokenBar) * 100) : 0;
-  const ptcTokenPct = ptcTokens > 0 ? Math.min(100, Math.max(3, (ptcTokens / maxTokenBar) * 100)) : 0;
+  const maxTokenBar = Math.max(stdTokens, ptcTokens, 1);
+  const stdBarPct = stdTokens > 0 ? Math.max(2, (stdTokens / maxTokenBar) * 100) : 0;
+  const ptcBarPct = ptcTokens > 0 ? Math.max(2, (ptcTokens / maxTokenBar) * 100) : 0;
+  const dockerReady = Boolean(health?.sandbox?.docker_available && health?.sandbox?.image_present);
+  const latestEvent = eventLogs[eventLogs.length - 1];
 
   return (
-    <main className="mx-auto max-w-7xl px-5 py-7 sm:px-6 lg:px-8">
-      {/* Header */}
-      <header className="mb-6 flex flex-col gap-4 border-b border-slate-700/80 pb-5 lg:flex-row lg:items-center lg:justify-between">
-        <div>
-          <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-500/20 ring-1 ring-emerald-400/50">
-              <Zap className="h-5 w-5 text-emerald-300" />
-            </div>
-            <div>
-              <div className="flex items-center gap-2.5">
-                <h1 className="text-2xl font-bold tracking-tight text-white">LocalPTC</h1>
-                <span className="rounded-full bg-slate-800 px-2.5 py-0.5 font-mono text-xs font-medium text-slate-200 ring-1 ring-slate-700">
-                  Live Race
-                </span>
-              </div>
-              <p className="text-sm text-slate-300">
-                Standard Sequential Tool Loop vs. Sandboxed Python Programmatic Tool Calling
-              </p>
-            </div>
-          </div>
+    <div className="flex h-screen flex-col overflow-hidden bg-black text-[#EDEDED]">
+      {/* 1. Compact Single-Row Header (h-14) */}
+      <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-[#222222] bg-black px-5">
+        <div className="flex min-w-0 items-baseline gap-3">
+          <span className="shrink-0 text-[15px] font-semibold tracking-tight text-white">
+            LocalPTC
+          </span>
+          <span className="hidden truncate text-xs text-[#A0A0A0] sm:inline">
+            Same tools. Same model. Chat loop vs. sandboxed Python.
+          </span>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
-          <span className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200">
-            <span
-              className={`h-2 w-2 rounded-full ${wsConnected ? "bg-emerald-400 animate-pulse" : "bg-rose-400"}`}
-            />
-            {wsConnected ? "WS Live" : "WS Reconnecting"}
+        <div className="flex shrink-0 items-center gap-3 whitespace-nowrap">
+          <span className="text-xs text-[#888888]">
+            <span className="mr-1 text-[#A0A0A0]">●</span>
+            {wsConnected ? "Live" : "Offline"}
+            <span className="mx-1.5 text-[#444444]">/</span>
+            {dockerReady ? "Docker" : "No Docker"}
           </span>
-          <span className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200">
-            <ShieldCheck
-              className={`h-4 w-4 ${
-                health?.sandbox?.docker_available && health?.sandbox?.image_present
-                  ? "text-emerald-400"
-                  : "text-amber-400"
-              }`}
-            />
-            {health?.sandbox?.docker_available && health?.sandbox?.image_present
-              ? "Docker Ready"
-              : "Sandbox Offline"}
-          </span>
+
           <select
             value={presetId}
-            onChange={(e) => setPresetId(e.target.value as PresetId)}
+            onChange={(e) => handlePresetChange(e.target.value as PresetId)}
             disabled={running}
-            className="rounded-lg border border-slate-600 bg-slate-900 px-3 py-2 text-sm font-medium text-white focus:border-emerald-400 focus:outline-none disabled:opacity-60"
+            className="h-8 rounded-md border border-[#262626] bg-[#0A0A0A] px-2.5 text-xs text-[#EDEDED] focus:border-[#555555] focus:outline-none disabled:opacity-50"
           >
             {PRESETS.map((p) => (
-              <option key={p.id} value={p.id}>
+              <option key={p.id} value={p.id} className="bg-[#0A0A0A] text-[#EDEDED]">
                 {p.label}
               </option>
             ))}
           </select>
+
           <button
             onClick={runBenchmark}
             disabled={running}
-            className="inline-flex items-center gap-2 rounded-lg bg-emerald-400 px-5 py-2 text-sm font-bold text-slate-950 shadow-lg shadow-emerald-500/20 transition hover:bg-emerald-300 disabled:cursor-not-allowed disabled:opacity-60"
+            className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md px-3.5 text-xs font-medium transition ${
+              running
+                ? "cursor-not-allowed bg-neutral-800 text-neutral-300"
+                : "bg-white text-black hover:bg-neutral-200"
+            }`}
           >
-            <Play className="h-4 w-4 fill-current" />
-            {running ? "Racing…" : "Run Benchmark"}
+            {running && (
+              <span className="h-3 w-3 animate-spin rounded-full border-2 border-neutral-500 border-t-neutral-200" />
+            )}
+            {running ? "Running…" : "Run Benchmark"}
           </button>
         </div>
       </header>
 
-      {/* Visible Error Banner */}
+      {/* Optional inline error banner */}
       {error && (
-        <div className="mb-6 flex items-start gap-3 rounded-xl border border-rose-500/60 bg-rose-950/70 px-4 py-3.5 text-sm font-medium text-rose-100 shadow-lg">
-          <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-rose-400" />
-          <div className="flex-1">
-            <div className="font-semibold text-rose-200">Benchmark Error</div>
-            <div className="mt-0.5 font-mono text-xs text-rose-100/90">{error}</div>
-          </div>
+        <div className="flex shrink-0 items-center justify-between gap-4 border-b border-[#EF4444]/40 bg-[#140808] px-5 py-2 text-xs text-[#EF4444]">
+          <span className="truncate font-mono">FAIL · {error}</span>
           <button
             onClick={() => setError(null)}
-            className="text-xs font-semibold text-rose-200 underline hover:text-white"
+            className="shrink-0 text-[#A0A0A0] underline hover:text-white"
           >
             Dismiss
           </button>
         </div>
       )}
 
-      {/* Top 4 KPI Summary Cards */}
-      <section className="mb-6 grid grid-cols-2 gap-4 lg:grid-cols-4">
-        <div className="rounded-xl border border-slate-700/80 bg-slate-900/90 p-5">
-          <div className="flex items-center gap-1.5 text-sm font-medium text-slate-300">
-            <Zap className="h-4 w-4 text-emerald-400" />
-            Speedup
-          </div>
-          <div className="mt-2 font-mono text-3xl font-extrabold text-emerald-300">
+      {/* 2. Flat 4-Column Result Strip */}
+      <section className="grid shrink-0 grid-cols-4 divide-x divide-[#222222] border-b border-[#222222] bg-[#0A0A0A]">
+        <div className="px-5 py-3">
+          <div className="text-[11px] font-medium text-[#666666]">Faster</div>
+          <div
+            className={`mt-0.5 font-mono text-2xl font-semibold leading-tight tabular-nums ${
+              report && report.comparison.speedup_x !== null
+                ? "text-[#22C55E]"
+                : report?.standard.error
+                  ? "text-[#EF4444]"
+                  : "text-[#EDEDED]"
+            }`}
+          >
             {report
               ? report.comparison.speedup_x !== null
                 ? `${report.comparison.speedup_x}×`
-                : "HTTP Err"
-              : running
-                ? "…"
-                : "—"}
+                : "ERR"
+              : "—"}
           </div>
-          <div className="mt-1 text-xs text-slate-300">
-            {report ? `${report.standard.wall_clock_sec}s → ${report.ptc.wall_clock_sec}s` : "Wall-clock comparison"}
+          <div className="mt-0.5 font-mono text-[11px] text-[#666666] tabular-nums">
+            {report
+              ? `${report.standard.wall_clock_sec.toFixed(2)}s → ${report.ptc.wall_clock_sec.toFixed(2)}s`
+              : showingLabel
+                ? `Showing: ${showingLabel}`
+                : "wall-clock"}
           </div>
         </div>
 
-        <div className="rounded-xl border border-slate-700/80 bg-slate-900/90 p-5">
-          <div className="flex items-center gap-1.5 text-sm font-medium text-slate-300">
-            <Sparkles className="h-4 w-4 text-sky-400" />
-            Token Reduction
-          </div>
-          <div className="mt-2 font-mono text-3xl font-extrabold text-sky-300">
+        <div className="px-5 py-3">
+          <div className="text-[11px] font-medium text-[#666666]">Tokens Saved</div>
+          <div
+            className={`mt-0.5 font-mono text-2xl font-semibold leading-tight tabular-nums ${
+              report && report.comparison.token_reduction_pct !== null
+                ? "text-[#22C55E]"
+                : "text-[#EDEDED]"
+            }`}
+          >
             {report
               ? report.comparison.token_reduction_pct !== null
-                ? `${report.comparison.token_reduction_pct}%`
-                : "N/A"
-              : running
-                ? "…"
-                : "—"}
-          </div>
-          <div className="mt-1 text-xs text-slate-300">
-            {report
-              ? `${report.standard.total_tokens.toLocaleString()} → ${report.ptc.total_tokens.toLocaleString()} tok`
-              : "Context bloat eliminated"}
-          </div>
-        </div>
-
-        <div className="rounded-xl border border-slate-700/80 bg-slate-900/90 p-5">
-          <div className="flex items-center gap-1.5 text-sm font-medium text-slate-300">
-            <Cpu className="h-4 w-4 text-violet-400" />
-            LLM Turns Saved
-          </div>
-          <div className="mt-2 font-mono text-3xl font-extrabold text-white">
-            {report
-              ? report.comparison.turns_saved !== null
-                ? report.comparison.turns_saved
+                ? `-${report.comparison.token_reduction_pct}%`
                 : "—"
-              : running
-                ? "…"
-                : "—"}
+              : "—"}
           </div>
-          <div className="mt-1 text-xs text-slate-300">
-            {report ? `${report.standard.llm_turns} → ${report.ptc.llm_turns} round-trips` : "Sequential vs. batched"}
+          <div className="mt-0.5 font-mono text-[11px] text-[#666666] tabular-nums">
+            {report && !report.standard.error
+              ? `${report.standard.total_tokens.toLocaleString()} → ${report.ptc.total_tokens.toLocaleString()}`
+              : report?.standard.error
+                ? `PTC used ${report.ptc.total_tokens.toLocaleString()} tokens`
+                : "prompt + output"}
           </div>
         </div>
 
-        <div className="rounded-xl border border-slate-700/80 bg-slate-900/90 p-5">
-          <div className="flex items-center gap-1.5 text-sm font-medium text-slate-300">
-            <CheckCircle2 className="h-4 w-4 text-emerald-400" />
-            PTC Accuracy
+        <div className="px-5 py-3">
+          <div className="text-[11px] font-medium text-[#666666]">AI Round-Trips</div>
+          <div className="mt-0.5 font-mono text-2xl font-semibold leading-tight text-[#EDEDED] tabular-nums">
+            {report
+              ? report.standard.error
+                ? `— → ${report.ptc.llm_turns}`
+                : `${report.standard.llm_turns} → ${report.ptc.llm_turns}`
+              : "—"}
           </div>
-          <div className="mt-2 flex items-center gap-2">
-            {ptcAccuracy ? (
-              ptcAccuracy.passed ? (
-                <>
-                  <CheckCircle2 className="h-7 w-7 text-emerald-400" />
-                  <span className="font-mono text-3xl font-extrabold text-emerald-300">
-                    {ptcAccuracy.score}/{ptcAccuracy.total}
-                  </span>
-                </>
-              ) : (
-                <>
-                  <XCircle className="h-7 w-7 text-rose-400" />
-                  <span className="font-mono text-3xl font-extrabold text-rose-300">
-                    {ptcAccuracy.score}/{ptcAccuracy.total}
-                  </span>
-                </>
-              )
-            ) : (
-              <span className="font-mono text-3xl font-extrabold text-slate-400">
-                {running ? "…" : "—"}
+          <div className="mt-0.5 font-mono text-[11px] text-[#666666] tabular-nums">
+            {report && report.comparison.turns_saved !== null
+              ? `${report.comparison.turns_saved} fewer calls`
+              : "sequential vs. batched"}
+          </div>
+        </div>
+
+        <div className="px-5 py-3">
+          <div className="flex items-center justify-between text-[11px] font-medium text-[#666666]">
+            <span>Answer Accuracy</span>
+            {showingLabel && report && (
+              <span className="truncate pl-2 text-[10px] text-[#666666]">
+                {showingLabel}
               </span>
             )}
           </div>
-          <div className="mt-1 text-xs text-slate-300">
+          <div
+            className={`mt-0.5 font-mono text-2xl font-semibold leading-tight tabular-nums ${
+              ptcAccuracy
+                ? ptcAccuracy.passed
+                  ? "text-[#22C55E]"
+                  : "text-[#EF4444]"
+                : "text-[#EDEDED]"
+            }`}
+          >
             {ptcAccuracy
-              ? ptcAccuracy.passed
-                ? "PASS — exact ground truth"
-                : "FAIL — missing/N/A value"
-              : "Ground-truth verification"}
+              ? `${ptcAccuracy.score}/${ptcAccuracy.total} ${ptcAccuracy.passed ? "PASS" : "FAIL"}`
+              : "—"}
           </div>
+          <div className="mt-0.5 text-[11px] text-[#666666]">exact match</div>
         </div>
       </section>
 
-      {/* Always-Visible Split-Screen Race Layout */}
-      <section className="mb-6 grid gap-5 lg:grid-cols-2">
-        {/* LEFT CARD: Standard Sequential Tool Loop (Amber/Red Accent) */}
-        <div className="flex flex-col rounded-2xl border-2 border-amber-500/40 bg-slate-900/95 shadow-xl">
-          <div className="flex items-center justify-between border-b border-amber-500/25 bg-amber-950/25 px-5 py-4">
+      {/* 3. 2-Column Side-by-Side Race (fills remaining viewport height cleanly) */}
+      <main className="grid min-h-0 flex-1 grid-cols-2 gap-4 px-5 py-4">
+        {/* LEFT COLUMN: Without LocalPTC */}
+        <section className="flex min-h-0 flex-col overflow-hidden rounded-md border border-[#222222] bg-[#0A0A0A]">
+          <div className="flex shrink-0 items-start justify-between border-b border-[#222222] px-4 py-3">
             <div>
-              <h2 className="text-base font-bold text-amber-200">Standard Sequential Loop</h2>
-              <p className="text-xs font-medium text-slate-200">
-                {stdTurns} turns · {stdTools} raw tool calls · noisy JSON re-sent every turn
+              <h2 className="text-sm font-medium text-[#EDEDED]">Without LocalPTC</h2>
+              <p className="text-xs text-[#666666]">
+                Standard AI tool loop · sends raw JSON every turn
               </p>
             </div>
-            <div className="flex items-center gap-2 rounded-lg bg-amber-500/20 px-3 py-1.5 font-mono text-base font-bold text-amber-200 ring-1 ring-amber-400/40">
-              <Timer className={`h-4 w-4 ${stdRunning ? "animate-spin" : ""}`} />
+            <div className="font-mono text-xl font-semibold text-[#EDEDED] tabular-nums">
               {stdElapsedSec.toFixed(2)}s
             </div>
           </div>
 
-          <div className="flex-1 space-y-4 p-5">
-            {/* Live Token Bloat Bar */}
-            <div>
-              <div className="mb-1.5 flex items-center justify-between text-xs font-semibold">
-                <span className="text-slate-200">Cumulative Context Bloat</span>
-                <span className="font-mono text-amber-200">{stdTokens.toLocaleString()} tokens</span>
+          <div className="flex min-h-0 flex-1 flex-col gap-3 p-4">
+            {/* Compact proportional wasted-token bar */}
+            <div className="shrink-0">
+              <div className="mb-1 flex items-center justify-between text-xs">
+                <span className="text-[#A0A0A0]">Tokens sent to AI</span>
+                <span className="font-mono text-[#EDEDED] tabular-nums">
+                  {stdTokens.toLocaleString()}
+                </span>
               </div>
-              <div className="h-4 w-full overflow-hidden rounded-full bg-slate-800 ring-1 ring-slate-700">
+              <div className="h-2 w-full overflow-hidden rounded-sm bg-[#161616]">
                 <div
-                  className="h-full rounded-full bg-gradient-to-r from-amber-500 via-orange-500 to-rose-500 transition-all duration-300"
-                  style={{ width: `${stdTokenPct}%` }}
+                  className="h-full rounded-sm bg-[#EF4444] transition-all duration-300"
+                  style={{ width: `${stdBarPct}%` }}
                 />
               </div>
             </div>
 
             {stdError && (
-              <div className="rounded-lg border border-rose-500/50 bg-rose-950/60 px-3.5 py-2.5 font-mono text-xs font-semibold text-rose-200">
-                {stdError}
+              <div className="shrink-0 rounded-md border border-[#EF4444]/40 bg-[#140808] px-3 py-2">
+                <div className="font-mono text-xs font-medium text-[#EF4444]">
+                  FAILED — {stdError.replace(/^FAILED\s*\(|\)$/g, "")}
+                </div>
+                <div className="mt-0.5 text-xs text-[#A0A0A0]">
+                  Context limit exceeded by raw tool JSON.
+                </div>
               </div>
             )}
 
-            {/* Live Step Feed */}
-            <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
-              {stdSteps.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-slate-700 bg-slate-950/50 px-4 py-8 text-center text-sm text-slate-300">
-                  {raceStarted ? "Waiting for Standard Loop turn 1…" : "Click Run Benchmark to start the race"}
+            {/* Compact single-line live turn list */}
+            <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto pr-1">
+              {stdRows.length === 0 ? (
+                <div className="flex h-full items-center justify-center text-xs text-[#666666]">
+                  {raceStarted ? "Starting standard tool loop…" : "Ready"}
                 </div>
               ) : (
-                stdSteps.map((step) => (
+                stdRows.map((row) => (
                   <div
-                    key={step.id}
-                    className={`flex items-center justify-between rounded-lg border px-3.5 py-2.5 text-sm ${
-                      step.kind === "error"
-                        ? "border-rose-500/50 bg-rose-950/50 text-rose-100"
-                        : step.kind === "tool"
-                          ? "border-amber-500/30 bg-amber-950/20 text-amber-100"
-                          : "border-slate-700/80 bg-slate-950/70 text-slate-100"
+                    key={row.id}
+                    className={`flex items-center justify-between gap-3 rounded-sm border px-3 py-1.5 font-mono text-xs ${
+                      row.isError
+                        ? "border-[#EF4444]/40 bg-[#140808] text-[#EF4444]"
+                        : "border-[#1C1C1C] bg-black text-[#EDEDED]"
                     }`}
                   >
-                    <span className="truncate font-mono text-xs font-medium">{step.label}</span>
-                    <div className="ml-3 flex shrink-0 items-center gap-2 font-mono text-xs">
-                      {step.badge && (
-                        <span className="rounded bg-rose-500/25 px-2 py-0.5 font-bold text-rose-200 ring-1 ring-rose-400/40">
-                          {step.badge}
-                        </span>
-                      )}
-                      {step.tokens !== undefined && (
-                        <span className="text-amber-200">{step.tokens.toLocaleString()} tok</span>
-                      )}
-                      {step.ms !== undefined && (
-                        <span className="text-slate-300">{step.ms.toFixed(0)}ms</span>
-                      )}
-                    </div>
+                    <span className="truncate">
+                      {row.label}
+                      {row.sizeText ? (
+                        <span className="text-[#A0A0A0]"> · {row.sizeText}</span>
+                      ) : null}
+                    </span>
+                    <span className="shrink-0 text-[11px] text-[#666666] tabular-nums">
+                      {row.tokens !== undefined ? `${row.tokens.toLocaleString()} tok` : ""}
+                      {row.tokens !== undefined && row.ms !== undefined ? " · " : ""}
+                      {row.ms !== undefined ? `${row.ms.toFixed(0)}ms` : ""}
+                    </span>
                   </div>
                 ))
               )}
             </div>
           </div>
-        </div>
+        </section>
 
-        {/* RIGHT CARD: LocalPTC (Emerald Accent) */}
-        <div className="flex flex-col rounded-2xl border-2 border-emerald-500/45 bg-slate-900/95 shadow-xl">
-          <div className="flex items-center justify-between border-b border-emerald-500/25 bg-emerald-950/25 px-5 py-4">
+        {/* RIGHT COLUMN: With LocalPTC */}
+        <section className="flex min-h-0 flex-col overflow-hidden rounded-md border border-[#222222] bg-[#0A0A0A]">
+          <div className="flex shrink-0 items-start justify-between border-b border-[#222222] px-4 py-3">
             <div>
-              <h2 className="text-base font-bold text-emerald-300">LocalPTC (Sandboxed Python)</h2>
-              <p className="text-xs font-medium text-slate-200">
-                {ptcTurns} turns · {ptcTokens.toLocaleString()} tokens total · concise stdout only
+              <h2 className="text-sm font-medium text-[#EDEDED]">With LocalPTC</h2>
+              <p className="text-xs text-[#666666]">
+                Writes 1 Python script · runs tools in locked sandbox
               </p>
             </div>
-            <div className="flex items-center gap-2 rounded-lg bg-emerald-500/20 px-3 py-1.5 font-mono text-base font-bold text-emerald-200 ring-1 ring-emerald-400/40">
-              <Timer className={`h-4 w-4 ${ptcRunning ? "animate-spin" : ""}`} />
+            <div className="font-mono text-xl font-semibold text-[#EDEDED] tabular-nums">
               {ptcElapsedSec.toFixed(2)}s
             </div>
           </div>
 
-          <div className="flex-1 space-y-4 p-5">
-            {/* Hardened Sandbox Badge + Token Bar */}
-            <div>
-              <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-xs font-semibold">
-                <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/15 px-2.5 py-1 font-mono text-xs text-emerald-200 ring-1 ring-emerald-400/40">
-                  <ShieldCheck className="h-3.5 w-3.5" />
-                  --network=none · read-only · {ptcSandboxMs > 0 ? `${ptcSandboxMs.toFixed(0)}ms` : ptcSandboxState} · {ptcTools}/{ptcTools || "?"} tools
+          <div className="flex min-h-0 flex-1 flex-col gap-3 p-4">
+            {/* Compact proportional token bar */}
+            <div className="shrink-0">
+              <div className="mb-1 flex items-center justify-between text-xs">
+                <span className="text-[#A0A0A0]">Tokens sent to AI</span>
+                <span className="font-mono text-[#EDEDED] tabular-nums">
+                  {ptcTokens.toLocaleString()}
                 </span>
-                {ptcAccuracy && (
-                  <span
-                    className={`rounded-full px-2.5 py-1 font-mono text-xs font-bold ring-1 ${
-                      ptcAccuracy.passed
-                        ? "bg-emerald-500/25 text-emerald-100 ring-emerald-400/50"
-                        : "bg-rose-500/25 text-rose-100 ring-rose-400/50"
-                    }`}
-                  >
-                    Accuracy: {ptcAccuracy.score}/{ptcAccuracy.total}{" "}
-                    {ptcAccuracy.passed ? "PASS" : "FAIL"}
-                  </span>
-                )}
               </div>
-              <div className="h-4 w-full overflow-hidden rounded-full bg-slate-800 ring-1 ring-slate-700">
+              <div className="h-2 w-full overflow-hidden rounded-sm bg-[#161616]">
                 <div
-                  className="h-full rounded-full bg-emerald-400 transition-all duration-300"
-                  style={{ width: `${ptcTokenPct}%` }}
+                  className="h-full rounded-sm bg-[#22C55E] transition-all duration-300"
+                  style={{ width: `${ptcBarPct}%` }}
                 />
               </div>
             </div>
 
-            {/* Generated Python Script */}
-            <div>
-              <div className="mb-1.5 flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-slate-200">
-                <Terminal className="h-4 w-4 text-emerald-400" />
-                Generated Python Orchestration Script
+            {/* Quiet 1-line sandbox strip (strictly monochrome) */}
+            <div className="shrink-0 truncate font-mono text-[11px] text-[#666666] tabular-nums">
+              Isolated Docker sandbox · no network ·{" "}
+              {ptcSandboxMs > 0
+                ? `${ptcSandboxMs.toFixed(0)}ms`
+                : ptcSandboxState === "running"
+                  ? "running…"
+                  : "—"}{" "}
+              · {ptcTools}/{ptcTools || (report?.ptc.tool_calls_count ?? 0)} tools
+            </div>
+
+            {/* Block 1: AI writes 1 script */}
+            <div className="flex min-h-0 flex-col">
+              <div className="mb-1 text-[11px] font-medium text-[#A0A0A0]">
+                1. AI writes 1 script
               </div>
-              <pre className="max-h-44 overflow-auto rounded-xl border border-slate-700 bg-slate-950 p-3.5 font-mono text-xs leading-relaxed text-emerald-200">
+              <pre className="max-h-40 overflow-y-auto rounded-md border border-[#222222] bg-black p-3 font-mono text-[12px] leading-snug text-[#EDEDED]">
                 {ptcCode ||
                   (ptcRunning
                     ? "# Waiting for Turn 1 Python script…"
-                    : "# Script appears here live on Turn 1")}
+                    : "# Script appears here on Turn 1")}
               </pre>
             </div>
 
-            {/* Distilled stdout */}
-            <div>
-              <div className="mb-1.5 flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-slate-200">
-                <Activity className="h-4 w-4 text-sky-400" />
-                Distilled Sandbox stdout
+            {/* Block 2: Clean output sent back to AI */}
+            <div className="flex min-h-0 flex-col">
+              <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-[#A0A0A0]">
+                <span>2. Clean output sent back to AI</span>
+                <span className="font-mono text-[#666666] tabular-nums">
+                  {ptcTurns > 0 ? `${ptcTurns} turns` : ""}
+                </span>
               </div>
-              <pre className="max-h-32 overflow-auto rounded-xl border border-slate-700 bg-slate-950 p-3.5 font-mono text-xs leading-relaxed text-sky-200">
+              <pre className="max-h-28 overflow-y-auto rounded-md border border-[#222222] bg-black p-3 font-mono text-[12px] leading-snug text-[#A0A0A0]">
                 {ptcStdout ||
                   (ptcSandboxState === "running"
-                    ? "Running inside isolated container…"
-                    : "(waiting for sandbox output)")}
+                    ? "Running in isolated container…"
+                    : "Waiting for sandbox output…")}
               </pre>
             </div>
           </div>
-        </div>
-      </section>
+        </section>
+      </main>
 
-      {/* Compact Auto-Scrolling Live /ws/traces Log */}
-      <section className="rounded-xl border border-slate-700/80 bg-slate-900/90 p-4">
-        <div className="mb-2.5 flex items-center justify-between">
-          <h3 className="text-sm font-bold text-white">Live Event Stream (`/ws/traces`)</h3>
-          <span className="font-mono text-xs text-slate-300">{eventLogs.length} events</span>
-        </div>
-        <div
-          ref={logContainerRef}
-          className="max-h-44 space-y-1.5 overflow-y-auto rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-xs"
+      {/* 4. 1-Line Collapsible Footer Ticker */}
+      <footer className="relative flex h-9 shrink-0 items-center justify-between border-t border-[#222222] bg-black px-5 font-mono text-xs text-[#777777]">
+        <span className="truncate pr-4">
+          {latestEvent
+            ? `${latestEvent.ts}  ${latestEvent.event_type}  [${latestEvent.arm}]  ${latestEvent.summary}`
+            : "Idle · Waiting for benchmark run"}
+        </span>
+
+        <button
+          onClick={() => setDrawerOpen((v) => !v)}
+          className="shrink-0 whitespace-nowrap text-xs text-[#A0A0A0] hover:text-white"
         >
-          {eventLogs.length === 0 ? (
-            <div className="text-slate-300">Ready. Live WebSocket events stream here during each run.</div>
-          ) : (
-            eventLogs.map((evt) => (
-              <div key={evt.id} className="flex items-center gap-2.5 text-slate-200">
-                <span className="shrink-0 text-slate-400">{evt.ts}</span>
-                <span
-                  className={`shrink-0 rounded px-2 py-0.5 text-[11px] font-bold ring-1 ${badgeClass(evt.event_type)}`}
-                >
-                  {evt.event_type}
-                </span>
-                <span className="shrink-0 text-[11px] uppercase text-slate-300">[{evt.arm}]</span>
-                <span className="truncate text-slate-100">{evt.summary}</span>
-              </div>
-            ))
-          )}
-        </div>
-      </section>
-    </main>
+          {drawerOpen ? "Hide trace" : `Inspect trace (${eventLogs.length})`}
+        </button>
+
+        {drawerOpen && (
+          <div className="absolute bottom-9 left-0 right-0 z-20 border-t border-[#222222] bg-[#0A0A0A]">
+            <div
+              ref={drawerScrollRef}
+              className="max-h-52 space-y-1 overflow-y-auto px-5 py-3 font-mono text-xs"
+            >
+              {eventLogs.length === 0 ? (
+                <div className="text-[#666666]">No events recorded yet.</div>
+              ) : (
+                eventLogs.map((evt) => (
+                  <div key={evt.id} className="flex items-center gap-3 text-[#A0A0A0]">
+                    <span className="shrink-0 text-[#666666]">{evt.ts}</span>
+                    <span className="w-28 shrink-0 text-[#EDEDED]">{evt.event_type}</span>
+                    <span className="w-8 shrink-0 text-[#666666]">[{evt.arm}]</span>
+                    <span className="truncate">{evt.summary}</span>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        )}
+      </footer>
+    </div>
   );
 }
