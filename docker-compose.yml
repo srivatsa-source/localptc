@@ -16,7 +16,7 @@ services:
       context: .
       dockerfile: Dockerfile.sandbox
     image: localptc-sandbox:latest
-    command: ["python", "-c", "print('localptc-sandbox image ready')"]
+    entrypoint: ["python", "-c", "print('localptc-sandbox image ready')"]
     restart: "no"
 
   mock-tools:
