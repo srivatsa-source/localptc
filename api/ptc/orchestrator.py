@@ -308,6 +308,7 @@ async def run_standard_loop(
     session_id: str = "default",
     max_turns: int = 12,
     trace_cb: TraceCallback | None = None,
+    event_cb: TraceCallback | None = None,
     mode_label: str = "standard",
     fallback_reason: str | None = None,
 ) -> OrchestratorResult:
@@ -353,6 +354,7 @@ async def run_standard_loop(
 
         calls = _get_tool_calls(resp)
         turn_ms = round((time.perf_counter() - turn_start) * 1000, 2)
+        tool_names = [str((c.get("function") or {}).get("name", "")) for c in calls]
         timeline.append(
             {
                 "turn": llm_turns,
@@ -360,11 +362,24 @@ async def run_standard_loop(
                 "input_tokens": in_tok,
                 "output_tokens": out_tok,
                 "duration_ms": turn_ms,
-                "tools_called": [
-                    str((c.get("function") or {}).get("name", "")) for c in calls
-                ],
+                "tools_called": tool_names,
             }
         )
+        if event_cb is not None:
+            await event_cb(
+                {
+                    "event_type": "turn_progress",
+                    "arm": "standard",
+                    "turn": llm_turns,
+                    "kind": "tool_request" if calls else "final_answer",
+                    "input_tokens": in_tok,
+                    "output_tokens": out_tok,
+                    "running_tokens": total_in + total_out,
+                    "duration_ms": turn_ms,
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
+                    "tools_called": tool_names,
+                }
+            )
 
         if not calls:
             break
@@ -382,14 +397,32 @@ async def run_standard_loop(
                 args = {}
 
             tool_calls_count += 1
+            hit = False
+            call_bytes = 0
             try:
                 result, hit = await dispatcher(t_name, args)
                 if hit:
                     cache_hits += 1
                 serialized = json.dumps(result, ensure_ascii=False)
-                raw_tool_bytes += len(serialized.encode("utf-8"))
+                call_bytes = len(serialized.encode("utf-8"))
+                raw_tool_bytes += call_bytes
             except Exception as exc:
                 serialized = json.dumps({"error": str(exc)})
+                call_bytes = len(serialized.encode("utf-8"))
+
+            if event_cb is not None:
+                await event_cb(
+                    {
+                        "event_type": "tool_call",
+                        "arm": "standard",
+                        "tool_name": t_name,
+                        "raw_bytes": call_bytes,
+                        "raw_kb": round(call_bytes / 1024, 1),
+                        "call_index": tool_calls_count,
+                        "cache_hit": hit,
+                        "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
+                    }
+                )
 
             messages.append(
                 {
@@ -437,6 +470,7 @@ async def run_ptc_request(
     max_retries: int | None = None,
     sandbox_timeout_sec: float | None = None,
     trace_cb: TraceCallback | None = None,
+    event_cb: TraceCallback | None = None,
 ) -> OrchestratorResult:
     """Orchestrate a request using Programmatic Tool Calling with 1-retry heal & fallback."""
     tools = request_body.get("tools") or []
@@ -507,6 +541,21 @@ async def run_ptc_request(
     first_text = _get_message_content(first_resp)
     extractor_tools = list(dict.fromkeys([*name_map.keys(), *allowed_tools]))
     code = extract_python_code(first_text, allowed_tools=extractor_tools)
+    if event_cb is not None:
+        await event_cb(
+            {
+                "event_type": "turn_progress",
+                "arm": "ptc",
+                "turn": llm_turns,
+                "kind": "ptc_script_gen",
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+                "running_tokens": total_in + total_out,
+                "duration_ms": timeline[-1]["duration_ms"],
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
+                "generated_code": code,
+            }
+        )
 
     # If the model ignored PTC (no script, no native tool calls), trigger 1 explicit nudge retry
     latest_resp = first_resp
@@ -579,7 +628,29 @@ async def run_ptc_request(
             fallback_reason="Model emitted native tool calls instead of Python script",
         )
 
-    dispatcher = _build_cached_dispatcher(raw_executor, tool_cache)
+    base_dispatcher = _build_cached_dispatcher(raw_executor, tool_cache)
+    ptc_call_idx = 0
+
+    async def dispatcher(name: str, args: dict[str, Any]) -> tuple[Any, bool]:
+        nonlocal ptc_call_idx
+        result, hit = await base_dispatcher(name, args)
+        ptc_call_idx += 1
+        if event_cb is not None:
+            raw_bytes = len(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+            await event_cb(
+                {
+                    "event_type": "tool_call",
+                    "arm": "ptc",
+                    "tool_name": name,
+                    "raw_bytes": raw_bytes,
+                    "raw_kb": round(raw_bytes / 1024, 1),
+                    "call_index": ptc_call_idx,
+                    "cache_hit": hit,
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
+                }
+            )
+        return result, hit
+
     repair_messages = copy.deepcopy(messages)
 
     async def _repair_callback(bad_code: str, error_text: str) -> str | None:
@@ -616,6 +687,15 @@ async def run_ptc_request(
         )
         return extract_python_code(_get_message_content(rep_resp), allowed_tools=extractor_tools)
 
+    if event_cb is not None:
+        await event_cb(
+            {
+                "event_type": "sandbox_start",
+                "arm": "ptc",
+                "code": code,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
+            }
+        )
     try:
         sbx_result, final_code = await execute_with_retry(
             code,
@@ -639,6 +719,21 @@ async def run_ptc_request(
             fallback_reason=str(exc),
         )
 
+    if event_cb is not None:
+        await event_cb(
+            {
+                "event_type": "sandbox_done",
+                "arm": "ptc",
+                "ok": sbx_result.ok,
+                "duration_ms": sbx_result.duration_ms,
+                "tool_calls_count": len(sbx_result.tool_calls),
+                "stdout": sbx_result.stdout,
+                "stderr": sbx_result.stderr,
+                "code": final_code,
+                "self_healed": sbx_result.attempts > 1,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
+            }
+        )
     if not sbx_result.ok:
         # Exhausted retry budget -> clean fallback to standard loop
         fallback = await run_standard_loop(
@@ -711,6 +806,20 @@ async def run_ptc_request(
             "duration_ms": round((time.perf_counter() - t_fin) * 1000, 2),
         }
     )
+    if event_cb is not None:
+        await event_cb(
+            {
+                "event_type": "turn_progress",
+                "arm": "ptc",
+                "turn": llm_turns,
+                "kind": "ptc_final_answer",
+                "input_tokens": f_in,
+                "output_tokens": f_out,
+                "running_tokens": total_in + total_out,
+                "duration_ms": timeline[-1]["duration_ms"],
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
+            }
+        )
 
     res = OrchestratorResult(
         response=final_resp,

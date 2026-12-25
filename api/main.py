@@ -158,8 +158,10 @@ class CompactRequest(BaseModel):
 
 
 class BenchmarkRunRequest(BaseModel):
-    mode: str = "auto"  # "auto" | "mock" | "ollama"
+    mode: str = "mock"  # "mock" | "ollama" | "openai" | "auto"
+    scenario: str = "chained"  # "chained" | "parallel"
     model: str | None = None
+    num_ctx: int = 8192
 
 
 def _normalize_input_to_items(raw_input: Any) -> list[dict[str, Any]]:
@@ -546,20 +548,57 @@ async def list_traces(limit: int = 30) -> dict[str, Any]:
 
 @app.post("/api/benchmark/run")
 async def trigger_benchmark(req: BenchmarkRunRequest) -> dict[str, Any]:
-    """Run the 5-tool side-by-side benchmark and broadcast traces live over WebSocket."""
+    """Run the side-by-side benchmark and broadcast real-time progress events over WebSocket."""
+    import uuid
+    from pathlib import Path
+
     from tests.benchmark import run_benchmark
+
+    run_id = f"run_{uuid.uuid4().hex[:8]}"
+    # Inside Docker, ensure localhost Ollama routes via host.docker.internal
+    orig_base = settings.UPSTREAM_BASE_URL
+    if (
+        req.mode == "ollama"
+        and Path("/.dockerenv").exists()
+        and ("localhost:11434" in orig_base or "127.0.0.1:11434" in orig_base)
+    ):
+        settings.UPSTREAM_BASE_URL = "http://host.docker.internal:11434/v1"
 
     try:
         report = await run_benchmark(
             mode=req.mode,
             model=req.model or settings.DEFAULT_MODEL,
+            scenario=req.scenario,
+            num_ctx=req.num_ctx,
             trace_cb=trace_hub.emit,
+            event_cb=trace_hub.emit,
+            run_id=run_id,
         )
+    except httpx.TimeoutException as exc:
+        msg = f"Upstream LLM timed out ({settings.UPSTREAM_BASE_URL}): {exc}"
+        await trace_hub.emit(
+            {"event_type": "bench_error", "arm": "system", "run_id": run_id, "error": msg, "timestamp": time.time()}
+        )
+        raise HTTPException(status_code=504, detail=msg) from exc
+    except httpx.HTTPError as exc:
+        msg = f"Upstream LLM connection error ({settings.UPSTREAM_BASE_URL}): {exc}"
+        await trace_hub.emit(
+            {"event_type": "bench_error", "arm": "system", "run_id": run_id, "error": msg, "timestamp": time.time()}
+        )
+        raise HTTPException(status_code=502, detail=msg) from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        msg = str(exc)
+        await trace_hub.emit(
+            {"event_type": "bench_error", "arm": "system", "run_id": run_id, "error": msg, "timestamp": time.time()}
+        )
+        raise HTTPException(status_code=500, detail=msg) from exc
+    finally:
+        settings.UPSTREAM_BASE_URL = orig_base
 
     trace_hub.latest_benchmark = report
-    await trace_hub.emit({"event_type": "benchmark_summary", "timestamp": time.time(), **report})
+    await trace_hub.emit(
+        {"event_type": "bench_complete", "arm": "system", "run_id": run_id, "timestamp": time.time(), **report}
+    )
     return report
 
 
@@ -572,16 +611,18 @@ async def websocket_traces(ws: WebSocket) -> None:
             json.dumps(
                 {
                     "event_type": "snapshot",
-                    "traces": trace_hub.recent(20),
+                    "traces": trace_hub.recent(25),
                     "latest_benchmark": trace_hub.latest_benchmark,
                 },
                 ensure_ascii=False,
             )
         )
         while True:
-            # Keep connection alive; ignore pings
-            await asyncio.wait_for(ws.receive_text(), timeout=60.0)
-    except (WebSocketDisconnect, asyncio.TimeoutError):
+            try:
+                await asyncio.wait_for(ws.receive_text(), timeout=25.0)
+            except asyncio.TimeoutError:
+                await ws.send_text(json.dumps({"event_type": "ping", "timestamp": time.time()}))
+    except WebSocketDisconnect:
         pass
     finally:
         trace_hub.disconnect(ws)

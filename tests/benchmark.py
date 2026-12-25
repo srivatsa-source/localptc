@@ -329,10 +329,20 @@ async def run_benchmark(
     scenario: str = "parallel",
     num_ctx: int = 8192,
     trace_cb: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    event_cb: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    run_id: str | None = None,
 ) -> dict[str, Any]:
     """Run identical task via Standard Sequential Loop vs. LocalPTC."""
     if scenario not in SCENARIOS:
         raise ValueError(f"Unknown scenario `{scenario}`. Expected one of: {sorted(SCENARIOS)}")
+
+    import uuid as _uuid
+
+    active_run_id = run_id or f"run_{_uuid.uuid4().hex[:8]}"
+
+    async def _emit(evt: dict[str, Any]) -> None:
+        if event_cb is not None:
+            await event_cb({"run_id": active_run_id, "timestamp": time.time(), **evt})
 
     base_url = settings.UPSTREAM_BASE_URL
     api_key = settings.UPSTREAM_API_KEY
@@ -423,6 +433,18 @@ async def run_benchmark(
         "tools": MOCK_TOOL_SCHEMAS,
     }
 
+    await _emit(
+        {
+            "event_type": "bench_start",
+            "arm": "system",
+            "mode": mode,
+            "scenario": scenario,
+            "model": target_model,
+            "upstream_source": upstream_source,
+            "expected_std_tools": len(SCENARIOS[scenario]["sequential_calls"]),
+        }
+    )
+
     std_res = None
     std_error: str | None = None
     std_error_status: int | None = None
@@ -436,6 +458,7 @@ async def run_benchmark(
             tracker=std_tracker,
             session_id=f"bench-{scenario}-std",
             trace_cb=trace_cb,
+            event_cb=_emit if event_cb is not None else None,
         )
     except httpx.HTTPStatusError as exc:
         code = exc.response.status_code
@@ -448,6 +471,39 @@ async def run_benchmark(
         )
     std_elapsed_ms = round((time.perf_counter() - std_t0) * 1000, 2)
 
+    if std_res is not None:
+        _std_text_tmp = _extract_response_text(std_res.response)
+        await _emit(
+            {
+                "event_type": "arm_complete",
+                "arm": "standard",
+                "wall_clock_sec": round(std_res.duration_ms / 1000.0, 3),
+                "llm_turns": std_res.llm_turns,
+                "total_tokens": std_res.total_tokens,
+                "tool_calls_count": std_res.tool_calls_count,
+                "raw_tool_bytes": std_res.raw_tool_bytes,
+                "accuracy": evaluate_accuracy(_std_text_tmp, scenario),
+            }
+        )
+    else:
+        await _emit(
+            {
+                "event_type": "arm_complete",
+                "arm": "standard",
+                "error": std_error,
+                "wall_clock_sec": round(std_elapsed_ms / 1000.0, 3),
+                "llm_turns": 0,
+                "total_tokens": 0,
+                "tool_calls_count": 0,
+                "accuracy": {
+                    "score": 0,
+                    "total": len(SCENARIOS[scenario]["ground_truth"]),
+                    "label": f"0/{len(SCENARIOS[scenario]['ground_truth'])} (HTTP {std_error_status})",
+                    "passed": False,
+                },
+            }
+        )
+
     try:
         ptc_res = await run_ptc_request(
             base_request,
@@ -458,6 +514,7 @@ async def run_benchmark(
             session_id=f"bench-{scenario}-ptc",
             mode="ptc",
             trace_cb=trace_cb,
+            event_cb=_emit if event_cb is not None else None,
         )
     finally:
         if warm_ready:
@@ -466,6 +523,21 @@ async def run_benchmark(
     ptc_text = _extract_response_text(ptc_res.response)
     ptc_acc = evaluate_accuracy(ptc_text, scenario)
     ptc_sec = max(ptc_res.duration_ms / 1000.0, 0.001)
+    await _emit(
+        {
+            "event_type": "arm_complete",
+            "arm": "ptc",
+            "mode_used": ptc_res.mode_used,
+            "wall_clock_sec": round(ptc_sec, 3),
+            "llm_turns": ptc_res.llm_turns,
+            "total_tokens": ptc_res.total_tokens,
+            "tool_calls_count": ptc_res.tool_calls_count,
+            "sandbox_duration_ms": ptc_res.sandbox_duration_ms,
+            "sandbox_stdout": ptc_res.sandbox_stdout,
+            "generated_code": ptc_res.generated_code,
+            "accuracy": ptc_acc,
+        }
+    )
 
     if std_res is not None:
         std_text = _extract_response_text(std_res.response)
