@@ -178,6 +178,19 @@ function inferPresetLabel(rep: BenchmarkReport): string {
   return rep.upstream_source || rep.model;
 }
 
+function formatStdoutDisplay(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      return JSON.stringify(JSON.parse(trimmed), null, 2);
+    } catch {
+      return raw;
+    }
+  }
+  return raw;
+}
+
 export default function DashboardPage() {
   const [presetId, setPresetId] = useState<PresetId>("mock_chained");
   const [running, setRunning] = useState(false);
@@ -190,12 +203,14 @@ export default function DashboardPage() {
 
   // Standard arm state
   const [stdRunning, setStdRunning] = useState(false);
+  const [stdLoadingModel, setStdLoadingModel] = useState(false);
   const [stdElapsedSec, setStdElapsedSec] = useState(0);
   const [stdTokens, setStdTokens] = useState(0);
   const [stdTurns, setStdTurns] = useState(0);
   const [stdTools, setStdTools] = useState(0);
   const [stdRows, setStdRows] = useState<StdRow[]>([]);
   const [stdError, setStdError] = useState<string | null>(null);
+  const [stdAccuracy, setStdAccuracy] = useState<AccuracyInfo | null>(null);
 
   // LocalPTC arm state
   const [ptcRunning, setPtcRunning] = useState(false);
@@ -229,12 +244,14 @@ export default function DashboardPage() {
     setRaceStarted(false);
     setShowingLabel(null);
     setStdRunning(false);
+    setStdLoadingModel(false);
     setStdElapsedSec(0);
     setStdTokens(0);
     setStdTurns(0);
     setStdTools(0);
     setStdRows([]);
     setStdError(null);
+    setStdAccuracy(null);
     setPtcRunning(false);
     setPtcElapsedSec(0);
     setPtcTokens(0);
@@ -253,11 +270,13 @@ export default function DashboardPage() {
     setReport(rep);
     setRaceStarted(true);
     setShowingLabel(inferPresetLabel(rep));
+    setStdLoadingModel(false);
     setStdElapsedSec(rep.standard.wall_clock_sec);
     setStdTokens(rep.standard.total_tokens);
     setStdTurns(rep.standard.llm_turns);
     setStdTools(rep.standard.tool_calls_count);
     setStdError(rep.standard.error || null);
+    setStdAccuracy(rep.standard.accuracy || null);
     setStdRows((prev) => {
       if (prev.length > 0 && !prev.every((r) => r.id.startsWith("syn-"))) {
         return prev;
@@ -326,8 +345,10 @@ export default function DashboardPage() {
 
       if (et === "bench_start") {
         setRaceStarted(true);
-        setStdRunning(true);
+        setStdLoadingModel(false);
         stdStartRef.current = performance.now();
+        setStdElapsedSec(0);
+        setStdRunning(true);
         pushLog(et, "sys", `${String(msg.model)} · ${String(msg.scenario)}`);
         return;
       }
@@ -434,10 +455,12 @@ export default function DashboardPage() {
         const arm = String(msg.arm || "");
         if (arm === "standard") {
           setStdRunning(false);
+          setStdLoadingModel(false);
           setStdElapsedSec(Number(msg.wall_clock_sec || 0));
           setStdTurns(Number(msg.llm_turns || 0));
           setStdTokens(Number(msg.total_tokens || 0));
           setStdTools(Number(msg.tool_calls_count || 0));
+          if (msg.accuracy) setStdAccuracy(msg.accuracy as AccuracyInfo);
           const errStr = msg.error ? String(msg.error) : null;
           if (errStr) setStdError(errStr);
 
@@ -567,8 +590,10 @@ export default function DashboardPage() {
     setRaceStarted(true);
     setRunning(true);
     setShowingLabel(preset.label);
-    stdStartRef.current = performance.now();
-    setStdRunning(true);
+    // Keep timer idle until `bench_start` arrives so model loading never causes a jump/reset
+    stdStartRef.current = null;
+    setStdLoadingModel(true);
+    setStdRunning(false);
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 180_000);
@@ -610,6 +635,7 @@ export default function DashboardPage() {
     } finally {
       clearTimeout(timer);
       setStdRunning(false);
+      setStdLoadingModel(false);
       setPtcRunning(false);
       setRunning(false);
     }
@@ -620,6 +646,19 @@ export default function DashboardPage() {
   const ptcBarPct = ptcTokens > 0 ? Math.max(2, (ptcTokens / maxTokenBar) * 100) : 0;
   const dockerReady = Boolean(health?.sandbox?.docker_available && health?.sandbox?.image_present);
   const latestEvent = eventLogs[eventLogs.length - 1];
+
+  const stdFailed = Boolean(
+    report &&
+      (report.standard.error ||
+        (report.standard.accuracy && !report.standard.accuracy.passed))
+  );
+  const bothPassed = Boolean(
+    report && report.standard.accuracy?.passed && report.ptc.accuracy?.passed
+  );
+  const stdFailedPtcPassed = Boolean(stdFailed && report?.ptc.accuracy?.passed);
+  const speedupVal = report?.comparison.speedup_x ?? null;
+  const tokReductionVal = report?.comparison.token_reduction_pct ?? null;
+  const formattedStdout = formatStdoutDisplay(ptcStdout);
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-black text-[#EDEDED]">
@@ -690,23 +729,27 @@ export default function DashboardPage() {
         <div className="px-5 py-3">
           <div className="text-[11px] font-medium text-[#666666]">Faster</div>
           <div
-            className={`mt-0.5 font-mono text-2xl font-semibold leading-tight tabular-nums ${
-              report && report.comparison.speedup_x !== null
-                ? "text-[#22C55E]"
-                : report?.standard.error
-                  ? "text-[#EF4444]"
-                  : "text-[#EDEDED]"
+            className={`mt-0.5 font-mono leading-tight tabular-nums ${
+              stdFailedPtcPassed
+                ? "text-xl font-semibold text-[#EDEDED]"
+                : bothPassed && speedupVal !== null && speedupVal >= 1.0
+                  ? "text-2xl font-semibold text-[#22C55E]"
+                  : "text-2xl font-semibold text-[#EDEDED]"
             }`}
           >
             {report
-              ? report.comparison.speedup_x !== null
-                ? `${report.comparison.speedup_x}×`
-                : "ERR"
+              ? stdFailedPtcPassed
+                ? "Baseline Failed"
+                : speedupVal !== null
+                  ? `${speedupVal}×`
+                  : "ERR"
               : "—"}
           </div>
           <div className="mt-0.5 font-mono text-[11px] text-[#666666] tabular-nums">
             {report
-              ? `${report.standard.wall_clock_sec.toFixed(2)}s → ${report.ptc.wall_clock_sec.toFixed(2)}s`
+              ? stdFailedPtcPassed
+                ? `Standard loop failed (${report.standard.accuracy?.score ?? 0}/${report.standard.accuracy?.total ?? 5})`
+                : `${report.standard.wall_clock_sec.toFixed(2)}s → ${report.ptc.wall_clock_sec.toFixed(2)}s`
               : showingLabel
                 ? `Showing: ${showingLabel}`
                 : "wall-clock"}
@@ -717,23 +760,31 @@ export default function DashboardPage() {
           <div className="text-[11px] font-medium text-[#666666]">Tokens Saved</div>
           <div
             className={`mt-0.5 font-mono text-2xl font-semibold leading-tight tabular-nums ${
-              report && report.comparison.token_reduction_pct !== null
+              bothPassed && tokReductionVal !== null && tokReductionVal > 0
                 ? "text-[#22C55E]"
-                : "text-[#EDEDED]"
+                : stdFailedPtcPassed
+                  ? "text-[#A0A0A0]"
+                  : "text-[#EDEDED]"
             }`}
           >
             {report
-              ? report.comparison.token_reduction_pct !== null
-                ? `-${report.comparison.token_reduction_pct}%`
-                : "—"
+              ? stdFailedPtcPassed
+                ? "—"
+                : tokReductionVal !== null
+                  ? tokReductionVal > 0
+                    ? `-${tokReductionVal}%`
+                    : `${Math.abs(tokReductionVal)}% more`
+                  : "—"
               : "—"}
           </div>
           <div className="mt-0.5 font-mono text-[11px] text-[#666666] tabular-nums">
-            {report && !report.standard.error
-              ? `${report.standard.total_tokens.toLocaleString()} → ${report.ptc.total_tokens.toLocaleString()}`
-              : report?.standard.error
-                ? `PTC used ${report.ptc.total_tokens.toLocaleString()} tokens`
-                : "prompt + output"}
+            {report
+              ? stdFailedPtcPassed
+                ? `Baseline aborted at ${report.standard.total_tokens.toLocaleString()} tok`
+                : !report.standard.error
+                  ? `${report.standard.total_tokens.toLocaleString()} → ${report.ptc.total_tokens.toLocaleString()}`
+                  : `PTC used ${report.ptc.total_tokens.toLocaleString()} tok`
+              : "prompt + output"}
           </div>
         </div>
 
@@ -741,14 +792,20 @@ export default function DashboardPage() {
           <div className="text-[11px] font-medium text-[#666666]">AI Round-Trips</div>
           <div className="mt-0.5 font-mono text-2xl font-semibold leading-tight text-[#EDEDED] tabular-nums">
             {report
-              ? report.standard.error
-                ? `— → ${report.ptc.llm_turns}`
-                : `${report.standard.llm_turns} → ${report.ptc.llm_turns}`
+              ? stdFailedPtcPassed
+                ? `${report.standard.llm_turns} (fail) → ${report.ptc.llm_turns}`
+                : report.standard.error
+                  ? `— → ${report.ptc.llm_turns}`
+                  : `${report.standard.llm_turns} → ${report.ptc.llm_turns}`
               : "—"}
           </div>
           <div className="mt-0.5 font-mono text-[11px] text-[#666666] tabular-nums">
-            {report && report.comparison.turns_saved !== null
-              ? `${report.comparison.turns_saved} fewer calls`
+            {report
+              ? stdFailedPtcPassed
+                ? `${report.ptc.tool_calls_count} tools executed`
+                : report.comparison.turns_saved !== null
+                  ? `${report.comparison.turns_saved} fewer calls`
+                  : "sequential vs. batched"
               : "sequential vs. batched"}
           </div>
         </div>
@@ -762,18 +819,32 @@ export default function DashboardPage() {
               </span>
             )}
           </div>
-          <div
-            className={`mt-0.5 font-mono text-2xl font-semibold leading-tight tabular-nums ${
-              ptcAccuracy
-                ? ptcAccuracy.passed
-                  ? "text-[#22C55E]"
-                  : "text-[#EF4444]"
-                : "text-[#EDEDED]"
-            }`}
-          >
-            {ptcAccuracy
-              ? `${ptcAccuracy.score}/${ptcAccuracy.total} ${ptcAccuracy.passed ? "PASS" : "FAIL"}`
-              : "—"}
+          <div className="mt-0.5 font-mono text-2xl font-semibold leading-tight tabular-nums">
+            {report && report.standard.accuracy && report.ptc.accuracy ? (
+              !report.standard.accuracy.passed ? (
+                <span>
+                  <span className="text-[#EF4444]">
+                    {report.standard.accuracy.score}/{report.standard.accuracy.total}
+                  </span>
+                  <span className="mx-1.5 text-[#666666]">→</span>
+                  <span className={report.ptc.accuracy.passed ? "text-[#22C55E]" : "text-[#EF4444]"}>
+                    {report.ptc.accuracy.score}/{report.ptc.accuracy.total}{" "}
+                    {report.ptc.accuracy.passed ? "PASS" : "FAIL"}
+                  </span>
+                </span>
+              ) : (
+                <span className={report.ptc.accuracy.passed ? "text-[#22C55E]" : "text-[#EF4444]"}>
+                  {report.ptc.accuracy.score}/{report.ptc.accuracy.total}{" "}
+                  {report.ptc.accuracy.passed ? "PASS" : "FAIL"}
+                </span>
+              )
+            ) : ptcAccuracy ? (
+              <span className={ptcAccuracy.passed ? "text-[#22C55E]" : "text-[#EF4444]"}>
+                {ptcAccuracy.score}/{ptcAccuracy.total} {ptcAccuracy.passed ? "PASS" : "FAIL"}
+              </span>
+            ) : (
+              <span className="text-[#EDEDED]">—</span>
+            )}
           </div>
           <div className="mt-0.5 text-[11px] text-[#666666]">exact match</div>
         </div>
@@ -783,15 +854,38 @@ export default function DashboardPage() {
       <main className="grid min-h-0 flex-1 grid-cols-2 gap-4 px-5 py-4">
         {/* LEFT COLUMN: Without LocalPTC */}
         <section className="flex min-h-0 flex-col overflow-hidden rounded-md border border-[#222222] bg-[#0A0A0A]">
-          <div className="flex shrink-0 items-start justify-between border-b border-[#222222] px-4 py-3">
-            <div>
+          <div className="flex shrink-0 items-start justify-between gap-3 border-b border-[#222222] px-4 py-3">
+            <div className="min-w-0">
               <h2 className="text-sm font-medium text-[#EDEDED]">Without LocalPTC</h2>
               <p className="text-xs text-[#666666]">
                 Standard AI tool loop · sends raw JSON every turn
               </p>
             </div>
-            <div className="font-mono text-xl font-semibold text-[#EDEDED] tabular-nums">
-              {stdElapsedSec.toFixed(2)}s
+            <div className="flex shrink-0 items-center gap-2.5">
+              {!stdRunning && !stdLoadingModel && (stdError || stdAccuracy) && (
+                stdError ? (
+                  <span className="rounded-sm border border-[#EF4444]/40 bg-[#140808] px-2 py-0.5 font-mono text-[11px] font-medium text-[#EF4444]">
+                    {report?.standard.error_status
+                      ? `HTTP ${report.standard.error_status} FAIL`
+                      : "FAIL"}
+                  </span>
+                ) : stdAccuracy && !stdAccuracy.passed ? (
+                  <span className="rounded-sm border border-[#EF4444]/40 bg-[#140808] px-2 py-0.5 font-mono text-[11px] font-medium text-[#EF4444]">
+                    {stdAccuracy.score}/{stdAccuracy.total} FAIL · {stdTools} tools
+                  </span>
+                ) : stdAccuracy ? (
+                  <span className="rounded-sm border border-[#262626] bg-black px-2 py-0.5 font-mono text-[11px] font-medium text-[#A0A0A0]">
+                    {stdAccuracy.score}/{stdAccuracy.total} PASS
+                  </span>
+                ) : null
+              )}
+              <div
+                className={`font-mono text-xl font-semibold tabular-nums ${
+                  stdLoadingModel ? "text-sm font-normal text-[#666666]" : "text-[#EDEDED]"
+                }`}
+              >
+                {stdLoadingModel ? "Loading model…" : `${stdElapsedSec.toFixed(2)}s`}
+              </div>
             </div>
           </div>
 
@@ -920,8 +1014,8 @@ export default function DashboardPage() {
                   {ptcTurns > 0 ? `${ptcTurns} turns` : ""}
                 </span>
               </div>
-              <pre className="max-h-28 overflow-y-auto rounded-md border border-[#222222] bg-black p-3 font-mono text-[12px] leading-snug text-[#A0A0A0]">
-                {ptcStdout ||
+              <pre className="max-h-28 overflow-y-auto whitespace-pre-wrap break-words rounded-md border border-[#222222] bg-black p-3 font-mono text-[12px] leading-snug text-[#A0A0A0]">
+                {formattedStdout ||
                   (ptcSandboxState === "running"
                     ? "Running in isolated container…"
                     : "Waiting for sandbox output…")}
