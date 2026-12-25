@@ -2,6 +2,9 @@
 
 Drop-in FastAPI proxy bringing Python Programmatic Tool Calling (PTC), stateful `/v1/responses` + `/v1/responses/compact`, and KV-cache-safe prompt canonicalization to local LLMs (Ollama, vLLM, llama.cpp).
 
+![LocalPTC live benchmark demo on 4 GB GTX 1650 with Ollama qwen2.5-coder:3b: Standard tool loop fails 0/5 vs. LocalPTC sandboxed Python 5/5 PASS](docs/assets/demo.gif)
+*Live 1× real-time run on a 4 GB GTX 1650 (`Ollama qwen2.5-coder:3b`): Standard tool loop fails `0/5` vs. LocalPTC sandboxed Python `5/5 PASS`.*
+
 > **Proof on live `openai/gpt-oss-20b` (Groq):** On both `parallel` (5 noisy tools) and `chained` (7 dependent tools), Standard Loop hit HTTP `429` rate limits and **crashed with `HTTP 413 Payload Too Large` (`0/5` accuracy)**. LocalPTC completed both in **`2` LLM turns, `0` retries, `~2.7k` tokens, `3.1–3.6 s`, and `5/5` accuracy** inside a hardened single-use Docker sandbox.
 
 ![LocalPTC vs. Standard Loop on Groq openai/gpt-oss-20b: Standard Loop hits 429 rate limits and HTTP 413 Payload Too Large while LocalPTC finishes in 3.613s with 5/5 accuracy](docs/assets/groq-gpt-oss-20b-parallel.png)
